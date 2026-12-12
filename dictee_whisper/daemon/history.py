@@ -1,0 +1,132 @@
+"""Historique des dictées : SQLite dans ~/.local/share/dictee-whisper/history.db."""
+
+from __future__ import annotations
+
+import sqlite3
+import threading
+from dataclasses import dataclass
+from datetime import datetime
+from pathlib import Path
+
+from dictee_whisper.config import HISTORY_DB
+
+SCHEMA = """
+CREATE TABLE IF NOT EXISTS entries (
+    id INTEGER PRIMARY KEY AUTOINCREMENT,
+    created_at TEXT NOT NULL,          -- ISO 8601 local
+    audio_path TEXT,
+    duration_s REAL NOT NULL DEFAULT 0,
+    text TEXT NOT NULL,
+    model TEXT,
+    size_bytes INTEGER NOT NULL DEFAULT 0
+);
+CREATE INDEX IF NOT EXISTS idx_entries_created ON entries(created_at);
+"""
+
+
+@dataclass(slots=True)
+class Entry:
+    id: int
+    created_at: str
+    audio_path: str | None
+    duration_s: float
+    text: str
+    model: str | None
+    size_bytes: int
+
+    @property
+    def dt(self) -> datetime:
+        return datetime.fromisoformat(self.created_at)
+
+
+class HistoryStore:
+    def __init__(self, db_path: Path = HISTORY_DB) -> None:
+        self.db_path = db_path
+        self._lock = threading.Lock()
+        self._conn = sqlite3.connect(str(db_path), check_same_thread=False)
+        self._conn.row_factory = sqlite3.Row
+        with self._lock:
+            self._conn.executescript(SCHEMA)
+            self._conn.commit()
+
+    def add(self, *, text: str, audio_path: str | None, duration_s: float, model: str | None) -> Entry:
+        size = Path(audio_path).stat().st_size if audio_path and Path(audio_path).exists() else 0
+        with self._lock:
+            cur = self._conn.execute(
+                "INSERT INTO entries(created_at, audio_path, duration_s, text, model, size_bytes) VALUES(?,?,?,?,?,?)",
+                (
+                    datetime.now().isoformat(timespec="seconds"),
+                    audio_path,
+                    duration_s,
+                    text,
+                    model,
+                    size,
+                ),
+            )
+            self._conn.commit()
+            row = self._conn.execute("SELECT * FROM entries WHERE id=?", (cur.lastrowid,)).fetchone()
+        return _row_to_entry(row)
+
+    def list(
+        self,
+        *,
+        start: datetime | None = None,
+        end: datetime | None = None,
+        query: str | None = None,
+        order: str = "desc",
+    ) -> list[Entry]:
+        sql = "SELECT * FROM entries"
+        clauses: list[str] = []
+        params: list[object] = []
+        if start:
+            clauses.append("created_at >= ?")
+            params.append(start.isoformat(timespec="seconds"))
+        if end:
+            clauses.append("created_at <= ?")
+            params.append(end.isoformat(timespec="seconds"))
+        if query:
+            clauses.append("text LIKE ?")
+            params.append(f"%{query}%")
+        if clauses:
+            sql += " WHERE " + " AND ".join(clauses)
+        sql += " ORDER BY created_at " + ("ASC" if order == "asc" else "DESC")
+        with self._lock:
+            rows = self._conn.execute(sql, params).fetchall()
+        return [_row_to_entry(r) for r in rows]
+
+    def get(self, entry_id: int) -> Entry | None:
+        with self._lock:
+            row = self._conn.execute("SELECT * FROM entries WHERE id=?", (entry_id,)).fetchone()
+        return _row_to_entry(row) if row else None
+
+    def delete(self, entry_id: int) -> bool:
+        entry = self.get(entry_id)
+        if entry is None:
+            return False
+        if entry.audio_path:
+            Path(entry.audio_path).unlink(missing_ok=True)
+        with self._lock:
+            self._conn.execute("DELETE FROM entries WHERE id=?", (entry_id,))
+            self._conn.commit()
+        return True
+
+    def total_size(self) -> int:
+        with self._lock:
+            row = self._conn.execute("SELECT COALESCE(SUM(size_bytes),0) AS s FROM entries").fetchone()
+        return int(row["s"])
+
+    def close(self) -> None:
+        with self._lock:
+            self._conn.close()
+
+
+def _row_to_entry(row: sqlite3.Row) -> Entry:
+    return Entry(
+        id=row["id"],
+        created_at=row["created_at"],
+        audio_path=row["audio_path"],
+        duration_s=row["duration_s"],
+        text=row["text"],
+        model=row["model"],
+        size_bytes=row["size_bytes"],
+    )

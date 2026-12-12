@@ -1,0 +1,59 @@
+name: Release
+
+# Sur la branche main : lint, tests, puis construction et publication d'une
+# release GitHub (roue + sdist) si elle n'existe pas encore pour la version
+# courante du projet. La branche dev ne déclenche que la CI (lint + tests).
+on:
+  push:
+    branches: [main]
+  workflow_dispatch:
+
+permissions:
+  contents: write
+
+jobs:
+  lint:
+    name: Lint (ruff)
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: astral-sh/setup-uv@v5
+      - run: uv sync --all-groups
+      - run: uv run ruff check .
+      - run: uv run ruff format --check .
+
+  test:
+    name: Tests (pytest)
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: astral-sh/setup-uv@v5
+      - run: uv sync --all-groups
+      - env:
+          QT_QPA_PLATFORM: offscreen
+        run: uv run pytest -q
+
+  release:
+    name: Construire et publier la release
+    needs: [lint, test]
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: astral-sh/setup-uv@v5
+      - name: Construire la roue et la sdist
+        run: uv build
+      - name: Lire la version
+        id: version
+        run: |
+          VERSION=$(uv run python -c 'import tomllib; print(tomllib.load(open("pyproject.toml", "rb"))["project"]["version"])')
+          echo "version=$VERSION" >> "$GITHUB_OUTPUT"
+      - name: Créer la release GitHub
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          TAG="v${{ steps.version.outputs.version }}"
+          if gh release view "$TAG" >/dev/null 2>&1; then
+            echo "La release $TAG existe déjà — rien à faire."
+          else
+            gh release create "$TAG" dist/* --title "$TAG" --generate-notes
+          fi
