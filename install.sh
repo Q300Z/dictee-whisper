@@ -32,7 +32,7 @@ else
     PKG=
 fi
 
-if ldconfig -p 2>/dev/null | grep -q libportaudio; then
+if grep -q libportaudio <(ldconfig -p 2>/dev/null); then
     echo "✔ PortAudio déjà présent."
 elif [[ -n "$PKG" ]]; then
     echo "ℹ Installation de PortAudio (sudo requis, une seule fois)…"
@@ -59,9 +59,23 @@ else
     UV="$HOME/.local/bin/uv"
 fi
 
-# --- 3. Installation du paquet ----------------------------------------------
-CHECKOUT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
-if [[ -f "$CHECKOUT_DIR/pyproject.toml" ]]; then
+# --- 3. Environnement virtuel + installation du paquet ------------------------
+# BASH_SOURCE est vide quand le script est pipé dans bash (curl | bash) : pas
+# de checkout local dans ce cas — installation depuis la release GitHub.
+if [[ -n "${BASH_SOURCE[0]:-}" ]]; then
+    CHECKOUT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
+else
+    CHECKOUT_DIR=""
+fi
+
+# Première installation : le venv n'existe pas encore, uv le crée (il télécharge
+# son propre CPython 3.12 si le système n'en a pas — cf. requires-python).
+if [[ ! -x "$VENV_DIR/bin/python" ]]; then
+    echo "ℹ Création de l'environnement virtuel Python…"
+    "$UV" venv --python 3.12 "$VENV_DIR"
+fi
+
+if [[ -n "$CHECKOUT_DIR" && -f "$CHECKOUT_DIR/pyproject.toml" ]]; then
     echo "ℹ Installation depuis le checkout local…"
     "$UV" pip install --python "$VENV_DIR/bin/python" --no-progress "$CHECKOUT_DIR"
 else
