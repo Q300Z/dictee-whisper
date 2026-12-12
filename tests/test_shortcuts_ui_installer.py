@@ -77,9 +77,11 @@ def test_installer_setup_systemd_dbus_coupling(tmp_path: Path, monkeypatch: pyte
     service_dir = tmp_path / "systemd"
     apps_dir = tmp_path / "apps"
     dbus_dir = tmp_path / "dbus"
+    icons_dir = tmp_path / "icons"
     monkeypatch.setattr(installer, "SERVICE_DIR", service_dir)
     monkeypatch.setattr(installer, "APPS_DIR", apps_dir)
     monkeypatch.setattr(installer, "DBUS_SERVICES_DIR", dbus_dir)
+    monkeypatch.setattr(installer, "ICONS_DIR", icons_dir)
     monkeypatch.setattr(installer, "_binaire", lambda nom: f"/usr/local/bin/{nom}")
     monkeypatch.setattr(installer, "_verifier_prerequis", lambda: None)
     monkeypatch.setattr(installer, "_enregistrer_raccourci_kde", lambda: None)
@@ -105,3 +107,9 @@ def test_installer_setup_systemd_dbus_coupling(tmp_path: Path, monkeypatch: pyte
     assert "X-KDE-Shortcuts=Ctrl+Alt" in desktop
     assert "Actions=Cancel;" in desktop
     assert "[Desktop Action Cancel]" in desktop
+
+    for size in (16, 22):
+        for state in ("idle", "recording", "transcribing", "offline"):
+            svg_path = icons_dir / f"{size}x{size}" / "status" / f"dictee-whisper-{state}-symbolic.svg"
+            assert svg_path.is_file()
+            assert "current-color-scheme" in svg_path.read_text(encoding="utf-8")

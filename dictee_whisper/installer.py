@@ -23,6 +23,7 @@ log = logging.getLogger("dictee.setup")
 SERVICE_DIR = xdg_config_home() / "systemd" / "user"
 APPS_DIR = xdg_data_home() / "applications"
 DBUS_SERVICES_DIR = xdg_data_home() / "dbus-1" / "services"
+ICONS_DIR = xdg_data_home() / "icons" / "hicolor"
 DESKTOP_ID = "dictee-whisper-toggle.desktop"
 
 # Ctrl+Alt, encodage QKeySequence("Ctrl+Alt")[0].toCombined()
@@ -113,6 +114,23 @@ def _raccourci_personnalise(texte: str) -> bool:
     """
     sequence = _extraire_sequence_kde(texte)
     return sequence not in ("", RACCOURCI_DEFAUT, RACCOURCI_DEFAUT_PORTABLE, "Alt+Shift+Space", "Alt+Shift+Espace")
+
+
+def _installer_icones() -> None:
+    """Installe les icônes SVG symboliques du systray dans le thème hicolor."""
+    from dictee_whisper.ui.icons import SIZES, STATES, icon_name, status_svg
+
+    for size in SIZES:
+        status_dir = ICONS_DIR / f"{size}x{size}" / "status"
+        for state in STATES:
+            _ecrire(status_dir / f"{icon_name(state)}.svg", status_svg(state, size))
+
+    if shutil.which("gtk-update-icon-cache") and (ICONS_DIR / "index.theme").is_file():
+        subprocess.run(  # noqa: S603
+            ["gtk-update-icon-cache", "-f", "-t", str(ICONS_DIR)],
+            capture_output=True,
+            check=False,
+        )
 
 
 def _enregistrer_raccourci_kde() -> None:
@@ -218,6 +236,7 @@ Exec={dictee_cli} cancel
 """,
     )
 
+    _installer_icones()
     _enregistrer_raccourci_kde()
 
     try:

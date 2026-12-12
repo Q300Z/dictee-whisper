@@ -18,59 +18,25 @@ import os
 import sys
 from collections.abc import Callable
 
-from PySide6.QtCore import QObject, QPoint, QRectF, Qt, QTimer, Signal, Slot
+from PySide6.QtCore import QFileSystemWatcher, QObject, QTimer, Signal, Slot
 from PySide6.QtDBus import QDBusConnection, QDBusMessage, QDBusPendingCallWatcher
-from PySide6.QtGui import QBrush, QColor, QIcon, QPainter, QPen, QPixmap
+from PySide6.QtGui import QIcon
 from PySide6.QtWidgets import QApplication, QMenu, QSystemTrayIcon
 
 from dictee_whisper.config import DBUS_INTERFACE, DBUS_OBJECT, DBUS_SERVICE
-from dictee_whisper.ui import theme
+from dictee_whisper.ui import icons, theme
 from dictee_whisper.ui.history import HistoryWindow
 from dictee_whisper.ui.overlay import OverlayWindow
 from dictee_whisper.ui.settings import SettingsWindow
 
 log = logging.getLogger("dictee.ui")
 
-# Couleurs Breeze pour les états.
-COULEUR_IDLE = "#4d4d4d"  # gris neutre (lisible sur clair comme sur sombre)
-COULEUR_RECORD = "#ed1515"  # rouge Breeze
-# L'accent « transcription » suit le thème système (vu au rendu de l'icône).
-
 LIBELLES = {
     "idle": "Dictée Whisper — en attente",
     "recording": "Dictée Whisper — enregistrement…",
     "transcribing": "Dictée Whisper — transcription…",
+    "offline": "Dictée Whisper — démon déconnecté",
 }
-
-
-def _icone_micro(couleur: str) -> QIcon:
-    """Dessine une icône de micro monochrome (pas de dépendance à un thème)."""
-    taille = 44  # rendu 2x pour les écrans HiDPI
-    pix = QPixmap(taille, taille)
-    pix.fill(Qt.GlobalColor.transparent)
-    p = QPainter(pix)
-    p.setRenderHint(QPainter.RenderHint.Antialiasing)
-    c = QColor(couleur)
-    ech = taille / 22.0
-
-    # Capsule du micro.
-    p.setPen(Qt.PenStyle.NoPen)
-    p.setBrush(QBrush(c))
-    p.drawRoundedRect(QRectF(8.6 * ech, 2.0 * ech, 4.8 * ech, 10.0 * ech), 2.4 * ech, 2.4 * ech)
-
-    # Arceau (demi-cercle inférieur).
-    pen = QPen(c)
-    pen.setWidthF(1.8 * ech)
-    pen.setCapStyle(Qt.PenCapStyle.RoundCap)
-    p.setPen(pen)
-    p.setBrush(Qt.BrushStyle.NoBrush)
-    p.drawArc(QRectF(5.6 * ech, 5.0 * ech, 10.8 * ech, 8.4 * ech), 180 * 16, 180 * 16)
-
-    # Pied.
-    p.drawLine(QPoint(int(11.0 * ech), int(14.4 * ech)), QPoint(int(11.0 * ech), int(18.0 * ech)))
-    p.drawLine(QPoint(int(7.5 * ech), int(19.5 * ech)), QPoint(int(14.5 * ech), int(19.5 * ech)))
-    p.end()
-    return QIcon(pix)
 
 
 class DaemonClient(QObject):
@@ -299,16 +265,18 @@ class TrayApp(QObject):
         self._history_window: HistoryWindow | None = None
         self._settings_window: SettingsWindow | None = None
 
+        self._state = "idle"
+
         self.menu = QMenu()
-        self.act_toggle = self.menu.addAction("Dicter")
+        self.act_toggle = self.menu.addAction(QIcon.fromTheme("audio-input-microphone"), "Dicter")
         self.act_toggle.triggered.connect(self.client.toggle)
         self.menu.addSeparator()
-        self.act_history = self.menu.addAction("Historique…")
+        self.act_history = self.menu.addAction(QIcon.fromTheme("view-history"), "Historique…")
         self.act_history.triggered.connect(self._open_history)
-        self.act_settings = self.menu.addAction("Réglages…")
+        self.act_settings = self.menu.addAction(QIcon.fromTheme("configure"), "Réglages…")
         self.act_settings.triggered.connect(self._open_settings)
         self.menu.addSeparator()
-        self.act_quit = self.menu.addAction("Quitter")
+        self.act_quit = self.menu.addAction(QIcon.fromTheme("application-exit"), "Quitter")
         self.act_quit.triggered.connect(app.quit)
 
         self.tray = QSystemTrayIcon(self._icone("idle"), app)
@@ -316,6 +284,12 @@ class TrayApp(QObject):
         self.tray.setContextMenu(self.menu)
         self.tray.setVisible(True)
         self.tray.activated.connect(self._on_activated)
+
+        # Surveiller kdeglobals : si le thème Plasma change à chaud, recharger
+        # l'icône du systray (en particulier pour le repli raster hors thème).
+        self._theme_watcher = QFileSystemWatcher(self)
+        self._theme_watcher.addPath(str(theme.KDEGLOBALS))
+        self._theme_watcher.fileChanged.connect(self._on_theme_changed)
 
         self.client.stateChanged.connect(self._on_state)
         self.client.connected.connect(self._on_connected)
@@ -334,20 +308,32 @@ class TrayApp(QObject):
 
     def _on_daemon_lost(self) -> None:
         log.warning("Démon injoignable ; nouvel essai dans 5 s")
+        self._state = "offline"
+        self.tray.setIcon(self._icone("offline"))
+        self.tray.setToolTip(LIBELLES["offline"])
+        self.overlay.set_state("idle")
         self._retry.start()
+
+    def _on_theme_changed(self, path: str) -> None:
+        self.tray.setIcon(self._icone(self._state))
+        if path not in self._theme_watcher.files():
+            self._theme_watcher.addPath(path)
 
     @Slot(str)
     def _on_state(self, state: str) -> None:
+        self._state = state
         self.tray.setIcon(self._icone(state))
         self.tray.setToolTip(LIBELLES.get(state, "Dictée Whisper"))
+        if state == "recording":
+            self.act_toggle.setText("Arrêter la dictée")
+            self.act_toggle.setIcon(QIcon.fromTheme("media-playback-stop"))
+        else:
+            self.act_toggle.setText("Dicter")
+            self.act_toggle.setIcon(QIcon.fromTheme("audio-input-microphone"))
         self.overlay.set_state(state)
 
     def _icone(self, state: str) -> QIcon:
-        couleur = {
-            "recording": COULEUR_RECORD,
-            "transcribing": theme.system_palette()["accent"],
-        }.get(state, COULEUR_IDLE)
-        return _icone_micro(couleur)
+        return icons.tray_icon(state)
 
     @Slot(QSystemTrayIcon.ActivationReason)
     def _on_activated(self, reason: QSystemTrayIcon.ActivationReason) -> None:
@@ -358,7 +344,7 @@ class TrayApp(QObject):
     def _open_history(self) -> None:
         if self._history_window is None:
             self._history_window = HistoryWindow(self.client, self.app, open_settings=self._open_settings)
-            self._history_window.setWindowIcon(self.tray.icon())
+            self._history_window.setWindowIcon(icons.window_icon())
         self._history_window.show()
         self._history_window.raise_()
         self._history_window.activateWindow()
@@ -366,7 +352,7 @@ class TrayApp(QObject):
     def _open_settings(self) -> None:
         if self._settings_window is None:
             self._settings_window = SettingsWindow(self.client)
-            self._settings_window.setWindowIcon(self.tray.icon())
+            self._settings_window.setWindowIcon(icons.window_icon())
             # Modèle changé dans les Réglages → resynchroniser la puce de l'overlay.
             self._settings_window.configApplied.connect(self.client.fetch_model)
         self._settings_window.show()
