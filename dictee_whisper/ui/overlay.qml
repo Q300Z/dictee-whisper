@@ -251,7 +251,7 @@ Window {
                             Rectangle {
                                 anchors.fill: parent
                                 radius: 18
-                                color: stopArea.hovered ? root.accentHoverColor : root.accentColor
+                                color: stopArea.containsMouse ? root.accentHoverColor : root.accentColor
                                 scale: stopArea.pressed ? 0.94 : 1.0
                                 Behavior on scale { NumberAnimation { duration: 80 } }
 
@@ -261,6 +261,46 @@ Window {
                                     height: 12
                                     radius: 2
                                     color: "#FFFFFF"
+                                }
+                            }
+                        }
+
+                        MouseArea {
+                            id: cancelRecMouse
+                            Layout.alignment: Qt.AlignVCenter
+                            Layout.preferredWidth: 36
+                            Layout.preferredHeight: 36
+                            hoverEnabled: true
+                            cursorShape: Qt.PointingHandCursor
+                            onClicked: root.cancelRequested()
+
+                            Rectangle {
+                                anchors.fill: parent
+                                radius: 18
+                                color: cancelRecMouse.containsMouse ? root.chipHoverColor : root.chipColor
+                                border.color: root.borderStrongColor
+                                border.width: 1
+
+                                Item {
+                                    anchors.centerIn: parent
+                                    width: 10
+                                    height: 10
+                                    Rectangle {
+                                        anchors.centerIn: parent
+                                        width: 10
+                                        height: 1.6
+                                        radius: 0.8
+                                        color: root.textColor
+                                        rotation: 45
+                                    }
+                                    Rectangle {
+                                        anchors.centerIn: parent
+                                        width: 10
+                                        height: 1.6
+                                        radius: 0.8
+                                        color: root.textColor
+                                        rotation: -45
+                                    }
                                 }
                             }
                         }
@@ -385,6 +425,7 @@ Window {
                         }
 
                         MouseArea {
+                            id: cancelMouse
                             Layout.alignment: Qt.AlignVCenter
                             Layout.preferredWidth: 36
                             Layout.preferredHeight: 36
@@ -396,7 +437,7 @@ Window {
                                 id: cancelArea
                                 anchors.fill: parent
                                 radius: 18
-                                color: cancelArea.hovered ? root.chipHoverColor : root.chipColor
+                                color: cancelMouse.containsMouse ? root.chipHoverColor : root.chipColor
                                 border.color: root.borderStrongColor
                                 border.width: 1
 
@@ -436,7 +477,7 @@ Window {
 
             Text {
                 id: hint
-                text: root.mode === "recording" ? "■ pour arrêter" : "× pour annuler"
+                text: root.mode === "recording" ? "■ arrêter · × annuler" : "× pour annuler"
                 font.family: "Noto Sans"
                 font.pixelSize: 12
                 // Texte système (blanc en thème sombre, sombre en thème clair) ;

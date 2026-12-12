@@ -2,9 +2,10 @@
 
 from __future__ import annotations
 
+import json
 import sqlite3
 import threading
-from dataclasses import dataclass
+from dataclasses import dataclass, field
 from datetime import datetime
 from pathlib import Path
 
@@ -18,7 +19,8 @@ CREATE TABLE IF NOT EXISTS entries (
     duration_s REAL NOT NULL DEFAULT 0,
     text TEXT NOT NULL,
     model TEXT,
-    size_bytes INTEGER NOT NULL DEFAULT 0
+    size_bytes INTEGER NOT NULL DEFAULT 0,
+    segments TEXT NOT NULL DEFAULT '[]'
 );
 CREATE INDEX IF NOT EXISTS idx_entries_created ON entries(created_at);
 """
@@ -33,6 +35,7 @@ class Entry:
     text: str
     model: str | None
     size_bytes: int
+    segments: list[dict[str, object]] = field(default_factory=list)
 
     @property
     def dt(self) -> datetime:
@@ -47,13 +50,26 @@ class HistoryStore:
         self._conn.row_factory = sqlite3.Row
         with self._lock:
             self._conn.executescript(SCHEMA)
+            cols = {r[1] for r in self._conn.execute("PRAGMA table_info(entries)").fetchall()}
+            if "segments" not in cols:
+                self._conn.execute("ALTER TABLE entries ADD COLUMN segments TEXT NOT NULL DEFAULT '[]'")
             self._conn.commit()
 
-    def add(self, *, text: str, audio_path: str | None, duration_s: float, model: str | None) -> Entry:
+    def add(
+        self,
+        *,
+        text: str,
+        audio_path: str | None,
+        duration_s: float,
+        model: str | None,
+        segments: list[dict[str, object]] | None = None,
+    ) -> Entry:
         size = Path(audio_path).stat().st_size if audio_path and Path(audio_path).exists() else 0
+        seg_json = json.dumps(segments or [], ensure_ascii=False)
         with self._lock:
             cur = self._conn.execute(
-                "INSERT INTO entries(created_at, audio_path, duration_s, text, model, size_bytes) VALUES(?,?,?,?,?,?)",
+                "INSERT INTO entries(created_at, audio_path, duration_s, text, model, size_bytes, segments) "
+                "VALUES(?,?,?,?,?,?,?)",
                 (
                     datetime.now().isoformat(timespec="seconds"),
                     audio_path,
@@ -61,6 +77,7 @@ class HistoryStore:
                     text,
                     model,
                     size,
+                    seg_json,
                 ),
             )
             self._conn.commit()
@@ -121,6 +138,12 @@ class HistoryStore:
 
 
 def _row_to_entry(row: sqlite3.Row) -> Entry:
+    raw_seg = row["segments"] if "segments" in row.keys() else "[]"  # noqa: SIM118
+    try:
+        parsed = json.loads(raw_seg) if raw_seg else []
+        segments = parsed if isinstance(parsed, list) else []
+    except (TypeError, ValueError):
+        segments = []
     return Entry(
         id=row["id"],
         created_at=row["created_at"],
@@ -129,4 +152,5 @@ def _row_to_entry(row: sqlite3.Row) -> Entry:
         text=row["text"],
         model=row["model"],
         size_bytes=row["size_bytes"],
+        segments=segments,
     )

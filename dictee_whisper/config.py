@@ -67,7 +67,8 @@ DEFAULTS: dict[str, str] = {
     "notify_when": "not_focused",  # always | never | not_focused
     "theme": "system",  # system | light | dark
     "microphone": "",  # vide = détection automatique
-    "ptt_key": "",  # ex. "KEY_F13" ; vide = raccourci clavier désactivé
+    "ptt_key": "",  # ex. "KEY_F13" ou "KEY_LEFTALT+KEY_SPACE" ; vide = désactivé
+    "cancel_key": "",  # ex. "KEY_ESC" ; vide = désactivé
     "shortcut_mode": "hold",  # hold (maintenir, PTT) | toggle (appuyer / ré-appuyer)
     "tray_icon": "1",
 }
@@ -78,10 +79,14 @@ class Config:
 
     def __init__(self, path: Path | None = None) -> None:
         self.path = path or CONFIG_FILE
-        self._parser = configparser.ConfigParser(default_section="main")
+        self._parser = configparser.ConfigParser(default_section="main", interpolation=None)
         self._parser["main"] = dict(DEFAULTS)
         if self.path.exists():
             self._parser.read(self.path, encoding="utf-8")
+            if self._parser.has_section("General"):
+                for key, value in self._parser.items("General"):
+                    self._parser["main"][key] = value
+                self._parser.remove_section("General")
 
     # -- Lecture ---------------------------------------------------------- #
     def get(self, key: str, fallback: str | None = None) -> str:
@@ -101,9 +106,24 @@ class Config:
         self._parser.set("main", key, str(value))
 
     def save(self) -> None:
-        ensure_dirs()
-        with open(self.path, "w", encoding="utf-8") as fh:
-            self._parser.write(fh)
+        self.path.parent.mkdir(parents=True, exist_ok=True)
+        tmp_path: Path | None = None
+        try:
+            with tempfile.NamedTemporaryFile(
+                "w",
+                encoding="utf-8",
+                dir=self.path.parent,
+                delete=False,
+                prefix=".dictee.conf.",
+            ) as fh:
+                tmp_path = Path(fh.name)
+                self._parser.write(fh)
+            os.chmod(tmp_path, 0o600)
+            os.replace(tmp_path, self.path)
+        except Exception:
+            if tmp_path is not None:
+                tmp_path.unlink(missing_ok=True)
+            raise
 
     def as_dict(self) -> dict[str, str]:
         return dict(self._parser["main"])

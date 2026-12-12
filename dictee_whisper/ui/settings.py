@@ -1,13 +1,14 @@
-"""Fenêtre « Réglages » : Général / Raccourcis / Modèles (maquette settings-v2).
+"""Fenêtre « Réglages » : Général / Modèles (maquette settings-v2).
 
 Barre latérale + pages + « Appliquer », rendu natif délégué au thème système
 (aucun CSS). « Appliquer » envoie TOUTE la configuration au démon
 (``applyConfig``, JSON) : le démon valide les clés, sauvegarde dictee.conf et
-recharge au vif (périphérique micro, PTT…).
+recharge au vif (périphérique micro, modèle…).
 
 Note : le combo « Thème » de la maquette n'est PAS implémenté — la clé de
 config « theme » n'est consommée nulle part et l'overlay suit déjà le thème
-système (kdeglobals) ; l'exposer serait un placebo.
+système (kdeglobals) ; l'exposer serait un placebo. Les raccourcis globaux sont
+configurés directement dans le panneau de configuration de KDE Plasma.
 """
 
 from __future__ import annotations
@@ -15,9 +16,10 @@ from __future__ import annotations
 import contextlib
 import json
 import logging
+import shutil
 
-from PySide6.QtCore import Qt, QTimer, Signal, Slot
-from PySide6.QtGui import QFont, QIcon
+from PySide6.QtCore import QProcess, Qt, QTimer, Signal, Slot
+from PySide6.QtGui import QIcon, QShowEvent
 from PySide6.QtWidgets import (
     QButtonGroup,
     QCheckBox,
@@ -57,23 +59,6 @@ _LANGUES = [
     ("中文 (mandarin)", "zh"),
 ]
 
-_MODES_RACCOURCI = [
-    ("Toggle — appuyer une fois pour démarrer, ré-appuyer pour arrêter et transcrire", "toggle"),
-    ("Maintenir la touche — push-to-talk (enregistre tant que la touche est maintenue)", "hold"),
-]
-
-_TOUCHES = [
-    ("Désactivé", ""),
-    ("F13", "KEY_F13"),
-    ("F14", "KEY_F14"),
-    ("F15", "KEY_F15"),
-    ("F16", "KEY_F16"),
-    ("F17", "KEY_F17"),
-    ("F18", "KEY_F18"),
-    ("F19", "KEY_F19"),
-    ("F20", "KEY_F20"),
-]
-
 _NOTIFICATIONS = [
     ("Si la fenêtre n'est pas au premier plan", "not_focused"),
     ("Toujours", "always"),
@@ -106,6 +91,7 @@ class SettingsWindow(QWidget):
         self._downloading: set[str] = set()  # noms en cours de téléchargement (poll 1 s)
         self._lignes_modeles: dict[str, QWidget] = {}
         self._modeles_data: list | None = None  # dernière réponse getModels (re-rendu après apply)
+        self._keep_status_once = False
         # Exclusivité des radios : chaque ligne a son propre QFrame parent, donc sans
         # groupe QButtonGroup chaque radio formerait son propre groupe (2 cochés = faux).
         self._groupe_modeles = QButtonGroup(self)
@@ -136,7 +122,6 @@ class SettingsWindow(QWidget):
         self._sidebar.setHorizontalScrollBarPolicy(Qt.ScrollBarPolicy.ScrollBarAlwaysOff)
         for texte, icone in (
             ("Général", "preferences-system"),
-            ("Raccourcis", "input-keyboard"),
             ("Modèles", "applications-system"),
         ):
             item = QListWidgetItem(QIcon.fromTheme(icone), texte)
@@ -149,8 +134,8 @@ class SettingsWindow(QWidget):
         self._stack = QStackedWidget()
         self._sidebar.currentRowChanged.connect(self._stack.setCurrentIndex)
         self._stack.addWidget(self._page_general())
-        self._stack.addWidget(self._page_raccourcis())
         self._stack.addWidget(self._page_modeles())
+        self._sidebar.setCurrentRow(0)
         haut.addWidget(self._stack, 1)
         racine.addLayout(haut, 1)
 
@@ -195,8 +180,8 @@ class SettingsWindow(QWidget):
         ligne_micro.addWidget(self._micro, 1)
         bouton_refresh = QToolButton()
         bouton_refresh.setIcon(QIcon.fromTheme("view-refresh"))
-        bouton_refresh.setToolTip("Retourner la liste des périphériques")
-        bouton_refresh.setAccessibleName("Retourner la liste des périphériques")
+        bouton_refresh.setToolTip("Actualiser la liste des périphériques")
+        bouton_refresh.setAccessibleName("Actualiser la liste des périphériques")
         bouton_refresh.setAutoRaise(True)
         bouton_refresh.setMinimumSize(24, 24)
         bouton_refresh.clicked.connect(self._charger_micros)
@@ -243,57 +228,28 @@ class SettingsWindow(QWidget):
         self._chk_collage = QCheckBox("Coller automatiquement la transcription dans la fenêtre active")
         form.addRow("", self._chk_collage)
 
+        self._btn_raccourcis_plasma = QPushButton(QIcon.fromTheme("configure-shortcuts"), "Configurer dans Plasma…")
+        self._btn_raccourcis_plasma.setToolTip(
+            "Ouvrir les raccourcis globaux de KDE Plasma (section « Dictée vocale (Whisper) »)"
+        )
+        self._btn_raccourcis_plasma.clicked.connect(self._ouvrir_raccourcis_plasma)
+        form.addRow("Raccourcis clavier :", self._btn_raccourcis_plasma)
+
         v.addLayout(form)
         v.addStretch(1)
         page.setWidget(contenu)
         return page
 
-    # -- Page Raccourcis ------------------------------------------------------- #
-    def _page_raccourcis(self) -> QWidget:
-        page = QWidget()
-        v = QVBoxLayout(page)
-        v.setContentsMargins(4, 4, 12, 4)
-        v.setSpacing(12)
-
-        intro = QLabel(
-            "Raccourci de dictée : le démon écoute la touche directement au niveau clavier "
-            "(indépendant des raccourcis globaux de Plasma)."
+    def _ouvrir_raccourcis_plasma(self) -> None:
+        for cmd in ("kcmshell6", "systemsettings"):
+            binaire = shutil.which(cmd)
+            if binaire and QProcess.startDetached(binaire, ["kcm_keys"]):
+                return
+        QMessageBox.information(
+            self,
+            "Raccourcis clavier",
+            "Ouvrez Configuration du système → Clavier → Raccourcis → « Dictée vocale (Whisper) ».",
         )
-        intro.setWordWrap(True)
-        v.addWidget(intro)
-
-        groupe = QFrame()
-        groupe.setFrameShape(QFrame.Shape.StyledPanel)
-        gv = QVBoxLayout(groupe)
-        gv.setContentsMargins(12, 10, 12, 10)
-        gv.setSpacing(6)
-        titre = QLabel("Raccourci de dictée")
-        police_titre = QFont()
-        police_titre.setBold(True)
-        titre.setFont(police_titre)
-        gv.addWidget(titre)
-
-        gv.addWidget(QLabel("Mode d'activation :"))
-        self._mode_raccourci = QComboBox()
-        _remplir_combo(self._mode_raccourci, _MODES_RACCOURCI)
-        gv.addWidget(self._mode_raccourci)
-
-        gv.addWidget(QLabel("Touche :"))
-        self._touche = QComboBox()
-        _remplir_combo(self._touche, _TOUCHES)
-        gv.addWidget(self._touche)
-
-        note = QLabel(
-            "« Toggle » : appuyer une fois démarre l'enregistrement, ré-appuyer arrête et "
-            "transcrit. « Maintenir » : enregistre uniquement tant que la touche est maintenue. "
-            "Nécessite un accès au clavier (groupe « input » ou règle udev). Alternative : "
-            "raccourci Plasma via la commande « dictee toggle »."
-        )
-        note.setWordWrap(True)
-        gv.addWidget(note)
-        v.addWidget(groupe)
-        v.addStretch(1)
-        return page
 
     # -- Page Modèles ---------------------------------------------------------- #
     def _page_modeles(self) -> QWidget:
@@ -321,8 +277,13 @@ class SettingsWindow(QWidget):
         return page
 
     # -- Chargement ------------------------------------------------------------ #
-    def charger(self) -> None:
+    def showEvent(self, event: QShowEvent) -> None:  # noqa: N802
+        super().showEvent(event)
+        self.charger()
+
+    def charger(self, *, keep_status: bool = False) -> None:
         """Recharge toute l'interface depuis le démon (config + micros + modèles)."""
+        self._keep_status_once = keep_status
         self._client.fetch_json("getConfig", (), self._on_config)  # type: ignore[union-attr]
         self._charger_micros()
         self._actualiser_modeles()
@@ -343,14 +304,14 @@ class SettingsWindow(QWidget):
         self._notification.setCurrentIndex(_index_valeur(self._notification, cfg.get("notify_when", "not_focused")))
         self._chk_presse_papiers.setChecked(cfg.get("copy_to_clipboard", "1") == "1")
         self._chk_collage.setChecked(cfg.get("auto_paste", "1") == "1")
-        self._mode_raccourci.setCurrentIndex(_index_valeur(self._mode_raccourci, cfg.get("shortcut_mode", "hold")))
-        self._touche.setCurrentIndex(_index_valeur(self._touche, cfg.get("ptt_key", "")))
         self._model = cfg.get("model", "small")
         # Race getConfig/getModels : si les modèles sont déjà affichés, les
         # re-rendre pour que la radio coché reflète le vrai modèle actif.
         if self._modeles_data is not None:
             self._afficher_modeles(self._modeles_data)
-        self._statut.setText("")
+        if not self._keep_status_once:
+            self._statut.setText("")
+        self._keep_status_once = False
 
     def _charger_micros(self) -> None:
         self._client.fetch_json("listMicrophones", (), self._on_mics)  # type: ignore[union-attr]
@@ -468,8 +429,6 @@ class SettingsWindow(QWidget):
                 "notify_when": str(self._notification.currentData()),
                 "copy_to_clipboard": "1" if self._chk_presse_papiers.isChecked() else "0",
                 "auto_paste": "1" if self._chk_collage.isChecked() else "0",
-                "ptt_key": str(self._touche.currentData()),
-                "shortcut_mode": str(self._mode_raccourci.currentData()),
                 "model": self._model,
             }
         )
@@ -488,7 +447,7 @@ class SettingsWindow(QWidget):
             self._statut.setText("Réglages appliqués.")
             QTimer.singleShot(4000, lambda: self._statut.setText(""))
             self.configApplied.emit()
-            self.charger()  # resynchronisation (valeurs relues depuis le fichier)
+            self.charger(keep_status=True)  # resynchronisation sans effacer le statut
         else:
             QMessageBox.warning(
                 self,

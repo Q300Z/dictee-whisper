@@ -77,7 +77,7 @@ fi
 
 if [[ -n "$CHECKOUT_DIR" && -f "$CHECKOUT_DIR/pyproject.toml" ]]; then
     echo "ℹ Installation depuis le checkout local…"
-    "$UV" pip install --python "$VENV_DIR/bin/python" --no-progress "$CHECKOUT_DIR"
+    "$UV" pip install --python "$VENV_DIR/bin/python" --reinstall-package dictee-whisper --no-progress "$CHECKOUT_DIR"
 else
     echo "ℹ Installation depuis la dernière release GitHub…"
     JSON=$(curl -fsSL "https://api.github.com/repos/$REPO/releases/latest")

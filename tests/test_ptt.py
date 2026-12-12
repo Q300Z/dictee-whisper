@@ -19,11 +19,11 @@ from typing import NamedTuple
 
 import pytest
 from evdev import ecodes
-from PySide6.QtCore import QCoreApplication, QObject
+from PySide6.QtCore import QCoreApplication, QObject, Qt
 
 import dictee_whisper.daemon.ptt as ptt_module
 from dictee_whisper.daemon import main as main_module
-from dictee_whisper.daemon.ptt import PTTListener
+from dictee_whisper.daemon.ptt import HoldWatcher, PTTListener, is_valid_key_spec, parse_key_spec
 
 
 class FauxEvent:
@@ -59,6 +59,7 @@ class FauxDevice:
         self._events = list(events or [])
         self._read_exception = read_exception
         self._sur_lecture = sur_lecture
+        self._active_keys: list[int] = []
         self.reads = 0
         self.closed = False
         self.fd_r, self.fd_w = os.pipe()
@@ -66,6 +67,9 @@ class FauxDevice:
 
     def capabilities(self) -> dict[int, list[int]]:
         return {ecodes.EV_KEY: self._codes}
+
+    def active_keys(self) -> list[int]:
+        return list(self._active_keys)
 
     def read(self) -> list:
         self.reads += 1
@@ -90,23 +94,31 @@ def feed(listener: PTTListener, valeurs: list[int], code: int = ecodes.KEY_F13) 
 
 def ecoute(listener: PTTListener) -> dict[str, list]:
     """Collecte les signaux dans un dictionnaire (connexions directes en test)."""
-    recu: dict[str, list] = {"started": [], "stopped": [], "pressed": []}
+    recu: dict[str, list] = {"started": [], "stopped": [], "pressed": [], "cancelled": []}
     # Signaux sans argument : le slot doit être appelable sans paramètre
     # (list.append en exigirait un — d'où les lambdas).
-    listener.started.connect(lambda: recu["started"].append(True))
-    listener.stopped.connect(lambda: recu["stopped"].append(True))
-    listener.pressed.connect(lambda: recu["pressed"].append(True))
+    direct = Qt.ConnectionType.DirectConnection
+    listener.started.connect(lambda: recu["started"].append(True), direct)
+    listener.stopped.connect(lambda: recu["stopped"].append(True), direct)
+    listener.pressed.connect(lambda: recu["pressed"].append(True), direct)
+    listener.cancelled.connect(lambda: recu["cancelled"].append(True), direct)
     return recu
 
 
 def faux_evdev(monkeypatch: pytest.MonkeyPatch, devices: dict[str, FauxDevice]) -> None:
     """Remplace le module evdev de ptt.py par un namespace contrôlé."""
+
+    def _open(path: str) -> FauxDevice:
+        dev = devices[path]
+        dev.path = path
+        return dev
+
     monkeypatch.setattr(
         ptt_module,
         "evdev",
         types.SimpleNamespace(
             list_devices=lambda: list(devices),
-            InputDevice=lambda path: devices[path],
+            InputDevice=_open,
             ecodes=ecodes,
         ),
     )
@@ -147,7 +159,7 @@ def test_mode_hold_autre_touche_igneree() -> None:
     listener = PTTListener("KEY_F13", mode="hold")
     recu = ecoute(listener)
     feed(listener, [1, 0], code=ecodes.KEY_A)
-    assert recu == {"started": [], "stopped": [], "pressed": []}
+    assert recu == {"started": [], "stopped": [], "pressed": [], "cancelled": []}
 
 
 def test_mode_toggle() -> None:
@@ -283,24 +295,46 @@ class FauxSignal:
 
 
 class FauxPTT:
-    def __init__(self, key: str, mode: str = "hold") -> None:
+    def __init__(self, key: str, mode: str = "hold", cancel_key: str = "") -> None:
         self.key = key
         self.mode = mode
+        self.cancel_key = cancel_key
         self.pressed = FauxSignal()
         self.started = FauxSignal()
         self.stopped = FauxSignal()
+        self.cancelled = FauxSignal()
         self.demarre = False
+
+    def status(self) -> dict[str, object]:
+        return {
+            "active": self.demarre,
+            "devices": 1 if self.demarre else 0,
+            "permission_ok": True,
+            "error": "",
+            "key": self.key,
+            "cancel_key": self.cancel_key,
+            "mode": self.mode,
+        }
 
 
 class FauxConfig:
-    def __init__(self, mode: str) -> None:
+    def __init__(self, mode: str, *, ptt_key: str = "KEY_F13", cancel_key: str = "") -> None:
         self.mode = mode
+        self.ptt_key = ptt_key
+        self.cancel_key = cancel_key
 
     def get(self, cle: str, defaut: str | None = None) -> str | None:
-        return {"ptt_key": "KEY_F13", "shortcut_mode": self.mode}.get(cle, defaut)
+        valeurs = {"ptt_key": self.ptt_key, "cancel_key": self.cancel_key, "shortcut_mode": self.mode}
+        return valeurs.get(cle, defaut)
 
     def get_int(self, cle: str) -> int:
         return 300
+
+    def get_bool(self, cle: str) -> bool:
+        return False
+
+    def as_dict(self) -> dict[str, str]:
+        return {"ptt_key": self.ptt_key, "cancel_key": self.cancel_key, "shortcut_mode": self.mode}
 
 
 @pytest.fixture
@@ -309,8 +343,8 @@ def daemon_simule(monkeypatch: pytest.MonkeyPatch) -> tuple[types.ModuleType, li
     instances: list[FauxPTT] = []
 
     class FauxPTTInstance(FauxPTT):
-        def __init__(self, key: str, mode: str = "hold") -> None:
-            super().__init__(key, mode)
+        def __init__(self, key: str, mode: str = "hold", cancel_key: str = "") -> None:
+            super().__init__(key, mode, cancel_key=cancel_key)
             instances.append(self)
 
         def start(self) -> None:
@@ -319,10 +353,29 @@ def daemon_simule(monkeypatch: pytest.MonkeyPatch) -> tuple[types.ModuleType, li
         def stop(self) -> None:
             self.demarre = False
 
+    class FauxRecorder:
+        running = False
+
+        def __init__(self, device: str | None = None) -> None:
+            self.device = device
+
+        def start(self) -> None:
+            self.running = True
+
+        def stop(self) -> None:
+            self.running = False
+
+        def duration(self) -> float:
+            return 0.1
+
+        def frames_array(self) -> object:
+            return types.SimpleNamespace(size=0)
+
     monkeypatch.setattr(main_module, "PTTListener", FauxPTTInstance)
     monkeypatch.setattr(main_module, "HistoryStore", lambda *a, **k: None)
     monkeypatch.setattr(main_module, "ModeleManager", lambda *a, **k: None)
-    monkeypatch.setattr(main_module, "Recorder", lambda device=None: None)
+    monkeypatch.setattr(main_module, "Recorder", FauxRecorder)
+    monkeypatch.setattr(main_module, "ensure_dirs", lambda: None)
     return main_module, instances
 
 
@@ -349,3 +402,363 @@ def test_cablage_daemon_hold(
     assert daemon.start in ptt.started.connectes
     assert daemon.stop in ptt.stopped.connectes
     assert ptt.pressed.connectes == []
+
+
+def test_cablage_daemon_cancel(
+    daemon_simule: tuple[types.ModuleType, list[FauxPTT]], monkeypatch: pytest.MonkeyPatch
+) -> None:
+    main_module, instances = daemon_simule
+    monkeypatch.setattr(main_module, "Config", lambda: FauxConfig("hold", cancel_key="KEY_ESC"))
+    daemon = main_module.Daemon()
+    ptt = instances[-1]
+    assert ptt.cancel_key == "KEY_ESC"
+    assert daemon.cancel in ptt.cancelled.connectes
+
+
+# -- Validation, combinaisons, annulation, FD hygiene, SYN_DROPPED, hotplug -- #
+
+
+def test_validation_key_spec() -> None:
+    assert parse_key_spec("KEY_F13") == (ecodes.KEY_F13,)
+    assert parse_key_spec("key_leftalt + key_space") == (ecodes.KEY_LEFTALT, ecodes.KEY_SPACE)
+    assert is_valid_key_spec("")
+    assert is_valid_key_spec("KEY_LEFTALT+KEY_LEFTSHIFT+KEY_SPACE")
+    for bad in ("EV_KEY", "REL_X", "keys", "KEY_A+KEY_A", "KEY_A+"):
+        assert not is_valid_key_spec(bad)
+        with pytest.raises(ValueError):
+            parse_key_spec(bad)
+
+
+def test_combinaison_hold_et_toggle() -> None:
+    listener = PTTListener("KEY_LEFTALT+KEY_SPACE", mode="hold")
+    recu = ecoute(listener)
+    feed(listener, [1], code=ecodes.KEY_LEFTALT)
+    assert recu["started"] == []  # appui partiel ignoré
+    feed(listener, [1], code=ecodes.KEY_SPACE)
+    assert len(recu["started"]) == 1
+    feed(listener, [2], code=ecodes.KEY_SPACE)
+    assert len(recu["started"]) == 1
+    feed(listener, [0], code=ecodes.KEY_SPACE)
+    assert len(recu["stopped"]) == 1
+    feed(listener, [0], code=ecodes.KEY_LEFTALT)
+    assert len(recu["stopped"]) == 1
+
+    t_listener = PTTListener("KEY_LEFTALT+KEY_SPACE", mode="toggle")
+    t_recu = ecoute(t_listener)
+    feed(t_listener, [1], code=ecodes.KEY_LEFTALT)
+    feed(t_listener, [1], code=ecodes.KEY_SPACE)
+    assert len(t_recu["pressed"]) == 1
+    feed(t_listener, [0], code=ecodes.KEY_SPACE)
+    feed(t_listener, [0], code=ecodes.KEY_LEFTALT)
+    assert len(t_recu["pressed"]) == 1
+
+
+def test_cancel_key_signal() -> None:
+    listener = PTTListener("KEY_F13", mode="hold", cancel_key="KEY_ESC")
+    recu = ecoute(listener)
+    feed(listener, [1], code=ecodes.KEY_ESC)
+    feed(listener, [2], code=ecodes.KEY_ESC)
+    assert len(recu["cancelled"]) == 1
+    feed(listener, [0], code=ecodes.KEY_ESC)
+    feed(listener, [1], code=ecodes.KEY_ESC)
+    assert len(recu["cancelled"]) == 2
+
+
+def test_collect_devices_exclut_clavier_virtuel_et_ferme_rejetes(monkeypatch: pytest.MonkeyPatch) -> None:
+    virtuel = FauxDevice(name="dictee-whisper")
+    clavier = FauxDevice(name="AT Translated Set 2 keyboard")
+    exotique = FauxDevice(name="Boitier exotique")
+    sans_touche = FauxDevice(name="Autre clavier", codes=(ecodes.KEY_A,))
+    faux_evdev(
+        monkeypatch,
+        {
+            "/dev/input/event1": virtuel,
+            "/dev/input/event2": clavier,
+            "/dev/input/event3": exotique,
+            "/dev/input/event4": sans_touche,
+        },
+    )
+    listener = PTTListener("KEY_F13", mode="hold")
+    assert listener._collect_devices() == [clavier]  # noqa: SLF001
+    assert virtuel.closed
+    assert sans_touche.closed
+    assert exotique.closed
+
+
+def test_enodev_pendant_hold_emet_stopped(monkeypatch: pytest.MonkeyPatch) -> None:
+    listener = PTTListener("KEY_F13", mode="hold")
+    recu = ecoute(listener)
+    dev = FauxDevice(events=[FauxEvent(1)])
+    os.write(dev.fd_w, b"\x00")
+    faux_evdev(monkeypatch, {"/dev/input/event3": dev})
+
+    thread = lance_run(listener)
+    assert attends(lambda: len(recu["started"]) == 1)
+    dev._read_exception = OSError(errno.ENODEV, "No such device")  # noqa: SLF001
+    os.write(dev.fd_w, b"\x00")
+    assert attends(lambda: dev.closed and len(recu["stopped"]) == 1)
+    listener._stop.set()  # noqa: SLF001
+    thread.join(timeout=5)
+
+
+def test_syn_dropped_resynchronise_hold() -> None:
+    listener = PTTListener("KEY_F13", mode="hold")
+    recu = ecoute(listener)
+    dev = FauxDevice()
+    listener._handle_event(FauxEvent(1), fd=dev.fd, dev=dev)  # noqa: SLF001
+    assert len(recu["started"]) == 1
+    dev._active_keys = []  # touche relâchée pendant la perte d'événements  # noqa: SLF001
+    listener._handle_event(FauxEvent(0, code=ecodes.SYN_DROPPED, type_=ecodes.EV_SYN), fd=dev.fd, dev=dev)  # noqa: SLF001
+    assert len(recu["stopped"]) == 1
+
+
+def test_hotplug_detecte_nouveau_clavier(monkeypatch: pytest.MonkeyPatch) -> None:
+    devices: dict[str, FauxDevice] = {}
+    faux_evdev(monkeypatch, devices)
+    listener = PTTListener("KEY_F13", mode="hold")
+    listener.RESCAN_INTERVAL_S = 0.05
+    recu = ecoute(listener)
+
+    thread = lance_run(listener)
+    clavier = FauxDevice(events=[FauxEvent(1), FauxEvent(0)], sur_lecture=listener._stop.set)  # noqa: SLF001
+    os.write(clavier.fd_w, b"\x00")
+    devices["/dev/input/event9"] = clavier
+
+    thread.join(timeout=5)
+    assert not thread.is_alive()
+    assert len(recu["started"]) == 1 and len(recu["stopped"]) == 1
+
+
+def test_daemon_lock_screen_validation_cancel_et_statut(
+    daemon_simule: tuple[types.ModuleType, list[FauxPTT]], monkeypatch: pytest.MonkeyPatch
+) -> None:
+    import json
+
+    main_module, _ = daemon_simule
+    monkeypatch.setattr(main_module, "Config", lambda: FauxConfig("hold"))
+    daemon = main_module.Daemon()
+
+    # Session verrouillée : start() est ignoré.
+    monkeypatch.setattr(daemon, "_is_session_locked", lambda: True)
+    daemon.start()
+    assert daemon.state is main_module.State.IDLE
+
+    # Enregistrement trop court (< 0.25 s) : stop() repasse en IDLE sans transcrire.
+    monkeypatch.setattr(daemon, "_is_session_locked", lambda: False)
+    daemon.start()
+    assert daemon.state is main_module.State.RECORDING
+    daemon.stop()
+    assert daemon.state is main_module.State.IDLE
+
+    # cancel() fonctionne aussi en TRANSCRIBING.
+    worker = main_module.TranscriptionWorker(None, "small", "fr", None)
+    daemon._worker = worker  # noqa: SLF001
+    daemon._set_state(main_module.State.TRANSCRIBING)  # noqa: SLF001
+    daemon.cancel()
+    assert daemon.state is main_module.State.IDLE
+    assert worker.cancelled is True
+
+    # Validation applyConfig.
+    assert daemon.applyConfig(json.dumps({"ptt_key": "EV_KEY"})) is False
+    assert daemon.applyConfig(json.dumps({"cancel_key": "REL_X"})) is False
+    assert daemon.applyConfig(json.dumps({"shortcut_mode": "invalid"})) is False
+
+    # getShortcutStatus retourne un JSON valide.
+    statut = json.loads(daemon.getShortcutStatus())
+    assert statut["backend"] == "evdev"
+    assert statut["key"] == "KEY_F13"
+    assert statut["active"] is True
+
+
+def test_collect_devices_garde_vrai_clavier_sans_mot_keyboard(monkeypatch: pytest.MonkeyPatch) -> None:
+    souris = FauxDevice(name="Gaming Mouse Keyboard", codes=(ecodes.KEY_LEFTCTRL, ecodes.KEY_LEFTALT))
+    keychron = FauxDevice(
+        name="Keychron K8 Pro",
+        codes=(
+            ecodes.KEY_A,
+            ecodes.KEY_Z,
+            ecodes.KEY_ENTER,
+            ecodes.KEY_SPACE,
+            ecodes.KEY_LEFTCTRL,
+            ecodes.KEY_LEFTALT,
+        ),
+    )
+    faux_evdev(monkeypatch, {"/dev/input/event2": souris, "/dev/input/event4": keychron})
+    listener = PTTListener("KEY_LEFTCTRL+KEY_LEFTALT", mode="toggle")
+    retenus = listener._collect_devices()  # noqa: SLF001
+    assert souris in retenus and keychron in retenus
+    assert not keychron.closed
+
+
+def test_combinaison_ctrl_alt_toggle() -> None:
+    listener = PTTListener("KEY_LEFTCTRL+KEY_LEFTALT", mode="toggle")
+    recu = ecoute(listener)
+    feed(listener, [1], code=ecodes.KEY_LEFTCTRL)
+    assert recu["pressed"] == []
+    feed(listener, [1], code=ecodes.KEY_LEFTALT)
+    assert len(recu["pressed"]) == 1
+    feed(listener, [0], code=ecodes.KEY_LEFTALT)
+    feed(listener, [0], code=ecodes.KEY_LEFTCTRL)
+    assert len(recu["pressed"]) == 1
+    feed(listener, [1], code=ecodes.KEY_LEFTCTRL)
+    feed(listener, [1], code=ecodes.KEY_LEFTALT)
+    assert len(recu["pressed"]) == 2
+
+
+def test_daemon_toggle_anti_rebond(
+    daemon_simule: tuple[types.ModuleType, list[FauxPTT]], monkeypatch: pytest.MonkeyPatch
+) -> None:
+    main_module, _ = daemon_simule
+    monkeypatch.setattr(main_module, "Config", lambda: FauxConfig("hold", ptt_key=""))
+    daemon = main_module.Daemon()
+    monkeypatch.setattr(daemon, "_is_session_locked", lambda: False)
+    monkeypatch.setattr(main_module.HoldWatcher, "capture_held_keys", classmethod(lambda cls: None))
+
+    horloge = [100.0]
+    monkeypatch.setattr(main_module.time, "monotonic", lambda: horloge[0])
+
+    # Premier toggle : démarre l'enregistrement.
+    daemon.toggle()
+    assert daemon.state is main_module.State.RECORDING
+
+    # Rafale d'auto-repeat (< 400 ms) : ignorée, l'enregistrement continue.
+    for dt in (0.05, 0.05, 0.05, 0.05):
+        horloge[0] += dt
+        daemon.toggle()
+        assert daemon.state is main_module.State.RECORDING
+
+    # Appui réel après la fenêtre anti-rebond : arrête l'enregistrement.
+    horloge[0] += 0.5
+    daemon.toggle()
+    assert daemon.state is main_module.State.IDLE
+
+
+def test_hold_watcher_capture_et_relachement(monkeypatch: pytest.MonkeyPatch) -> None:
+    virtuel = FauxDevice(name="dictee-whisper")
+    virtuel._active_keys = [ecodes.KEY_LEFTCTRL]  # noqa: SLF001
+    souris = FauxDevice(name="Logitech Mouse", codes=(ecodes.BTN_LEFT,))
+    souris._active_keys = [ecodes.BTN_LEFT]  # noqa: SLF001
+    clavier = FauxDevice(
+        name="Keychron K8",
+        codes=(ecodes.KEY_A, ecodes.KEY_Z, ecodes.KEY_ENTER, ecodes.KEY_SPACE, ecodes.KEY_LEFTCTRL, ecodes.KEY_LEFTALT),
+    )
+    clavier._active_keys = [ecodes.KEY_LEFTCTRL, ecodes.KEY_LEFTALT, ecodes.BTN_LEFT]  # noqa: SLF001
+    faux_evdev(
+        monkeypatch,
+        {"/dev/input/event1": virtuel, "/dev/input/event2": souris, "/dev/input/event3": clavier},
+    )
+
+    watcher = HoldWatcher.capture_held_keys()
+    assert watcher is not None
+    assert virtuel.closed and souris.closed and not clavier.closed
+    assert watcher.still_held() is True
+
+    # Relâchement d'une seule touche de la combinaison → plus maintenu.
+    clavier._active_keys = [ecodes.KEY_LEFTCTRL]  # noqa: SLF001
+    assert watcher.still_held() is False
+
+    watcher.close()
+    assert clavier.closed
+
+
+def test_daemon_toggle_hybride_appui_court(
+    daemon_simule: tuple[types.ModuleType, list[FauxPTT]], monkeypatch: pytest.MonkeyPatch
+) -> None:
+    main_module, _ = daemon_simule
+    monkeypatch.setattr(main_module, "Config", lambda: FauxConfig("hold", ptt_key=""))
+    daemon = main_module.Daemon()
+    monkeypatch.setattr(daemon, "_is_session_locked", lambda: False)
+
+    horloge = [100.0]
+    monkeypatch.setattr(main_module.time, "monotonic", lambda: horloge[0])
+
+    held = [True]
+
+    class FauxWatcher:
+        def still_held(self) -> bool:
+            return held[0]
+
+        def close(self) -> None:
+            pass
+
+    monkeypatch.setattr(main_module.HoldWatcher, "capture_held_keys", classmethod(lambda cls: FauxWatcher()))
+
+    daemon.toggle()
+    assert daemon.state is main_module.State.RECORDING
+
+    # Relâchement rapide (< HOLD_THRESHOLD_S) : reste en enregistrement (mode toggle).
+    horloge[0] += 0.15
+    held[0] = False
+    daemon._poll_hold_release()  # noqa: SLF001
+    assert daemon.state is main_module.State.RECORDING
+
+    # 2e appui sur le raccourci : termine l'enregistrement.
+    horloge[0] += 2.0
+    daemon.toggle()
+    assert daemon.state is main_module.State.IDLE
+
+
+def test_daemon_toggle_hybride_maintien_et_relachement(
+    daemon_simule: tuple[types.ModuleType, list[FauxPTT]], monkeypatch: pytest.MonkeyPatch
+) -> None:
+    main_module, _ = daemon_simule
+    monkeypatch.setattr(main_module, "Config", lambda: FauxConfig("hold", ptt_key=""))
+    daemon = main_module.Daemon()
+    monkeypatch.setattr(daemon, "_is_session_locked", lambda: False)
+
+    horloge = [100.0]
+    monkeypatch.setattr(main_module.time, "monotonic", lambda: horloge[0])
+
+    held = [True]
+
+    class FauxWatcher:
+        def still_held(self) -> bool:
+            return held[0]
+
+        def close(self) -> None:
+            pass
+
+    monkeypatch.setattr(main_module.HoldWatcher, "capture_held_keys", classmethod(lambda cls: FauxWatcher()))
+
+    daemon.toggle()
+    assert daemon.state is main_module.State.RECORDING
+
+    # Répétitions auto kglobalaccel à 0.6s et 1.2s : ignorées car touches maintenues.
+    horloge[0] += 0.6
+    daemon.toggle()
+    horloge[0] += 0.6
+    daemon.toggle()
+    assert daemon.state is main_module.State.RECORDING
+
+    # Relâchement après maintien (>= HOLD_THRESHOLD_S) : arrête l'enregistrement.
+    horloge[0] += 0.3
+    held[0] = False
+    daemon._poll_hold_release()  # noqa: SLF001
+    assert daemon.state is main_module.State.IDLE
+
+    # Un toggle d'auto-repeat encore en vol 100 ms plus tard est absorbé sans redémarrer.
+    horloge[0] += 0.1
+    daemon.toggle()
+    assert daemon.state is main_module.State.IDLE
+
+
+def test_daemon_toggle_repli_fin_repetition_sans_evdev(
+    daemon_simule: tuple[types.ModuleType, list[FauxPTT]], monkeypatch: pytest.MonkeyPatch
+) -> None:
+    main_module, _ = daemon_simule
+    monkeypatch.setattr(main_module, "Config", lambda: FauxConfig("hold", ptt_key=""))
+    daemon = main_module.Daemon()
+    monkeypatch.setattr(daemon, "_is_session_locked", lambda: False)
+    monkeypatch.setattr(main_module.HoldWatcher, "capture_held_keys", classmethod(lambda cls: None))
+
+    horloge = [100.0]
+    monkeypatch.setattr(main_module.time, "monotonic", lambda: horloge[0])
+
+    daemon.toggle()
+    assert daemon.state is main_module.State.RECORDING
+    horloge[0] += 0.05
+    daemon.toggle()
+    assert daemon._repeat_release_timer.isActive()  # noqa: SLF001
+
+    daemon._on_repeat_released()  # noqa: SLF001
+    assert daemon.state is main_module.State.IDLE

@@ -17,13 +17,18 @@ machine, puis collé dans le champ actif.
 - **Dictée instantanée** : appui sur le raccourci → l'enregistrement démarre →
   nouvelle pression (ou relâchement, selon le mode) → transcription et collage dans
   le champ actif.
-- **Deux modes d'activation** ([Réglages → Raccourcis](docs/configuration.md)) :
-  - *Toggle* : appuyer une fois pour démarrer, ré-appuyer pour arrêter et transcrire ;
-  - *Maintenir la touche* : push-to-talk, l'enregistrement dure tant que la touche
-    est maintenue.
-  - Le raccourci est écouté directement au niveau clavier (evdev), donc indépendant
-    des raccourcis globaux de Plasma ; l'alternative `dictee toggle` (kglobalaccel)
-    reste disponible.
+- **Raccourcis Plasma natifs (deux modes automatiques)** : configurés dans
+  *Configuration du système → Clavier → Raccourcis → « Dictée vocale (Whisper) »*
+  (accessible depuis *Réglages → Général → Configurer dans Plasma…*), avec
+  actions **Basculer la dictée** (`dictee toggle`) et **Annuler la dictée**
+  (`dictee cancel`). `Ctrl+Alt` par défaut :
+  - *Appui court (toggle)* : un appui démarre, un second appui arrête et transcrit ;
+  - *Appui maintenu (push-to-talk)* : maintenir la touche pendant la dictée, le
+    relâchement arrête et transcrit.
+- **Mode avancé `evdev`** ([docs/configuration.md](docs/configuration.md)) :
+  écoute directe au niveau clavier configurable dans `dictee.conf` (`ptt_key`,
+  `shortcut_mode = hold | toggle`, `cancel_key`), utile notamment pour le
+  push-to-talk (*Maintenir la touche*).
 - **Icône de zone** : rouge pendant l'enregistrement, bleue pendant la
   transcription, grise au repos ; clic pour basculer la dictée.
 - **Overlay d'enregistrement** : fenêtre layer-shell au thème système, multi-écrans,
@@ -34,7 +39,7 @@ machine, puis collé dans le champ actif.
   suppression. Partage direct vers un appareil Android via KDE Connect.
 - **Réglages** : langue, modèle Whisper (téléchargement depuis l'interface),
   microphone, durée maximale, collage automatique, son d'alerte, notifications,
-  raccourci clavier et mode d'activation.
+  accès direct aux raccourcis Plasma.
 - **Interface D-Bus** : le démon expose `org.dictee.Daemon` sur le bus de session ;
   tout programme peut piloter la dictée (`toggle`, `start`, `stop`, `getState`, …).
 
@@ -112,7 +117,7 @@ PortAudio et groupes), et activent :
 - les services systemd utilisateur `dictee-whisper` (démon) et
   `dictee-whisper-tray` (icône de zone) ;
 - l'activation D-Bus `org.dictee.Daemon` (le démon démarre aussi à la demande) ;
-- le raccourci global KDE par défaut (Alt, modifiable dans
+- le raccourci global KDE par défaut (`Ctrl+Alt`, modifiable dans
   Configuration → Raccourcis → « Dictée vocale (Whisper) »).
 
 ### Depuis les sources (développement)

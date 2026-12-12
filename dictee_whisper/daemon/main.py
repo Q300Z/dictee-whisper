@@ -9,13 +9,14 @@ from __future__ import annotations
 
 import json
 import logging
+import os
 import sys
 import time
 from enum import StrEnum
 from pathlib import Path
 
 from PySide6.QtCore import QCoreApplication, QObject, QThread, QTimer, Signal, Slot
-from PySide6.QtDBus import QDBusConnection
+from PySide6.QtDBus import QDBus, QDBusConnection, QDBusMessage
 
 from dictee_whisper.config import (
     DBUS_INTERFACE,
@@ -29,8 +30,9 @@ from dictee_whisper.config import (
 from dictee_whisper.daemon.history import HistoryStore
 from dictee_whisper.daemon.models import ModeleManager
 from dictee_whisper.daemon.paste import coller, jouer_son
-from dictee_whisper.daemon.ptt import EVDEV_DISPO, PTTListener
+from dictee_whisper.daemon.ptt import EVDEV_DISPO, HoldWatcher, PTTListener, is_valid_key_spec
 from dictee_whisper.daemon.recorder import Recorder
+from dictee_whisper.installer import read_kde_shortcut
 
 log = logging.getLogger("dictee.daemon")
 
@@ -47,12 +49,24 @@ class TranscriptionWorker(QThread):
     finished_ok = Signal(str, float)  # texte, durée de transcription
     failed = Signal(str)
 
-    def __init__(self, audio: object, model_name: str, lang: str, prompt: str | None) -> None:  # noqa: ANN001
+    def __init__(
+        self,
+        audio: object,  # noqa: ANN001
+        model_name: str,
+        lang: str,
+        prompt: str | None,
+        duration: float = 0.0,
+        audio_path: Path | None = None,
+    ) -> None:
         super().__init__()
         self.audio = audio  # np.ndarray float32
         self.model_name = model_name
         self.lang = lang
         self.prompt = prompt
+        self.duration = duration
+        self.audio_path = audio_path
+        self.cancelled = False
+        self.segments: list[dict[str, object]] = []
 
     def run(self) -> None:  # noqa: D102
         try:
@@ -60,12 +74,15 @@ class TranscriptionWorker(QThread):
 
             cfg = Config()
             debut = time.monotonic()
-            modele = WhisperModel(
-                self.model_name,
-                device="cpu",
-                compute_type=cfg.get("compute_type"),
-                cpu_threads=cfg.get_int("threads"),
-            )
+            opts = {
+                "device": "cpu",
+                "compute_type": cfg.get("compute_type"),
+                "cpu_threads": cfg.get_int("threads"),
+            }
+            try:
+                modele = WhisperModel(self.model_name, local_files_only=True, **opts)
+            except OSError:
+                modele = WhisperModel(self.model_name, **opts)
             segments, _infos = modele.transcribe(
                 self.audio,
                 language=self.lang or None,
@@ -74,7 +91,15 @@ class TranscriptionWorker(QThread):
                 initial_prompt=self.prompt or None,
                 condition_on_previous_text=False,
             )
-            texte = " ".join(s.text.strip() for s in segments).strip()
+            morceaux: list[str] = []
+            items: list[dict[str, object]] = []
+            for s in segments:
+                t = s.text.strip()
+                if t:
+                    morceaux.append(t)
+                    items.append({"start": round(float(s.start), 2), "end": round(float(s.end), 2), "text": t})
+            self.segments = items
+            texte = " ".join(morceaux).strip()
             self.finished_ok.emit(texte, time.monotonic() - debut)
         except Exception as exc:  # le démon ne doit jamais mourir
             log.exception("Échec de transcription")
@@ -83,6 +108,11 @@ class TranscriptionWorker(QThread):
 
 class Daemon(QObject):
     """Objet exposé sur le bus de session (interface org.dictee.Daemon)."""
+
+    TOGGLE_DEBOUNCE_S: float = 0.4
+    HOLD_THRESHOLD_S: float = 0.35
+    HOLD_POLL_MS: int = 50
+    REPEAT_RELEASE_MS: int = 450
 
     stateChanged = Signal(str)
     entryAdded = Signal(int)
@@ -105,13 +135,30 @@ class Daemon(QObject):
         # conservée ici jusqu'à la destruction réelle (signal destroyed).
         self._retiring_workers: list[TranscriptionWorker] = []
         self._record_start = 0.0
+        self._last_toggle_ts = 0.0
+        self._hold_watcher: HoldWatcher | None = None
+        self._hold_start_ts = 0.0
         self._ptt: PTTListener | None = None
+        self._ptt_signature: tuple[str, str, str] | None = None
         self._max_seconds = self.cfg.get_int("max_seconds") or 300
+        # Bouton × pendant la transcription : le résultat du worker en cours
+        # sera jeté (voir cancel() / _on_transcribed).
+        self._transcription_annulee = False
 
         # Timer : arrêt automatique si durée maximale dépassée.
         self._ui_timer = QTimer(self)
         self._ui_timer.setInterval(1000)
         self._ui_timer.timeout.connect(self._check_timeout)
+
+        # Détection hybride toggle / maintien (push-to-talk) sur le raccourci.
+        self._hold_timer = QTimer(self)
+        self._hold_timer.setInterval(self.HOLD_POLL_MS)
+        self._hold_timer.timeout.connect(self._poll_hold_release)
+
+        self._repeat_release_timer = QTimer(self)
+        self._repeat_release_timer.setSingleShot(True)
+        self._repeat_release_timer.setInterval(self.REPEAT_RELEASE_MS)
+        self._repeat_release_timer.timeout.connect(self._on_repeat_released)
 
         # Battement de cœur : un handler Python de signal Unix ne s'exécute
         # qu'entre deux bytecodes ; or app.exec() idle reste en C++ sans
@@ -126,24 +173,32 @@ class Daemon(QObject):
 
     # -- Raccourci clavier (evdev) ---------------------------------------------- #
     def _start_ptt(self) -> None:
-        """(Re)démarre le listener clavier selon ``ptt_key`` + ``shortcut_mode``.
+        """(Re)démarre le listener clavier selon ``ptt_key``, ``cancel_key`` et ``shortcut_mode``.
 
         Mode ``hold`` : appui → start, relâchement → stop (PTT).
         Mode ``toggle`` : chaque appui → toggle (appui 1 démarre, appui 2
         arrête et transcrit) ; le relâchement est ignoré.
         """
+        key = (self.cfg.get("ptt_key") or "").strip()
+        cancel_key = (self.cfg.get("cancel_key") or "").strip()
+        mode = (self.cfg.get("shortcut_mode", "hold") or "hold").strip().lower()
+        sig = (key, cancel_key, mode)
+        if sig == self._ptt_signature and (not key or self._ptt is not None):
+            return
+
         if self._ptt:
             self._ptt.stop()
             self._ptt = None
-        key = self.cfg.get("ptt_key").strip()
+        self._ptt_signature = sig
         if not key:
             return
         if not EVDEV_DISPO:
             log.warning("Raccourci demandé mais evdev indisponible")
             return
-        mode = self.cfg.get("shortcut_mode", "hold").strip().lower()
         try:
-            self._ptt = PTTListener(key, mode=mode)
+            self._ptt = (
+                PTTListener(key, mode=mode, cancel_key=cancel_key) if cancel_key else PTTListener(key, mode=mode)
+            )
             # Signaux émis depuis le thread « ptt-listener » : la connexion est
             # « automatique » → différée vers le thread du démon (QTimer, état,
             # workers ne sont jamais touchés hors thread principal).
@@ -152,9 +207,12 @@ class Daemon(QObject):
             else:
                 self._ptt.started.connect(self.start)
                 self._ptt.stopped.connect(self.stop)
+            if cancel_key and hasattr(self._ptt, "cancelled"):
+                self._ptt.cancelled.connect(self.cancel)
             self._ptt.start()
             log.info("Raccourci clavier actif : %s (mode %s)", key, mode)
         except ValueError as exc:
+            self._ptt = None
             log.warning("Raccourci clavier : %s", exc)
 
     # -- Garde-fou durée ------------------------------------------------------ #
@@ -192,16 +250,88 @@ class Daemon(QObject):
     def getEntryCount(self) -> int:  # noqa: N802
         return len(self.history.list())
 
+    def _start_hold_watch(self) -> None:
+        self._stop_hold_watch()
+        watcher = HoldWatcher.capture_held_keys()
+        if watcher is not None:
+            self._hold_watcher = watcher
+            self._hold_start_ts = time.monotonic()
+            self._hold_timer.start()
+
+    def _stop_hold_watch(self) -> None:
+        self._hold_timer.stop()
+        self._repeat_release_timer.stop()
+        if self._hold_watcher is not None:
+            self._hold_watcher.close()
+            self._hold_watcher = None
+
+    def _poll_hold_release(self) -> None:
+        if self._hold_watcher is None or self.state is not State.RECORDING:
+            self._stop_hold_watch()
+            return
+        if not self._hold_watcher.still_held():
+            held = time.monotonic() - self._hold_start_ts
+            self._stop_hold_watch()
+            if held >= self.HOLD_THRESHOLD_S:
+                log.info("Relâchement après maintien (%.2f s) → fin de dictée", held)
+                self._last_toggle_ts = time.monotonic()
+                self.stop()
+            else:
+                log.info("Appui court (%.2f s) → mode toggle maintenu", held)
+
+    def _on_repeat_released(self) -> None:
+        if self.state is State.RECORDING and self._hold_watcher is None:
+            log.info("Fin de répétition clavier → fin de dictée (mode maintien)")
+            self._last_toggle_ts = time.monotonic()
+            self.stop()
+
     @Slot()
     def toggle(self) -> None:  # noqa: N802
+        now = time.monotonic()
+        if self._hold_watcher is not None and self.state is State.RECORDING:
+            self._last_toggle_ts = now
+            log.info("toggle ignoré (maintien en cours)")
+            return
+        dt = now - self._last_toggle_ts
+        self._last_toggle_ts = now
+        if dt < self.TOGGLE_DEBOUNCE_S:
+            if self.state is State.RECORDING and self._hold_watcher is None:
+                self._repeat_release_timer.start(self.REPEAT_RELEASE_MS)
+            log.info("toggle ignoré (rebond/répétition, %.0f ms)", dt * 1000)
+            return
+        log.info("toggle reçu (état=%s)", self.state.value)
         if self.state is State.IDLE:
             self.start()
+            if self.state is State.RECORDING:
+                self._start_hold_watch()
         elif self.state is State.RECORDING:
             self.stop()
+
+    def _is_session_locked(self) -> bool:
+        """True si l'écran de session est verrouillé (évite d'enregistrer/coller sur le lock screen)."""
+        try:
+            bus = QDBusConnection.sessionBus()
+            if not bus.isConnected():
+                return False
+            msg = QDBusMessage.createMethodCall(
+                "org.freedesktop.ScreenSaver",
+                "/ScreenSaver",
+                "org.freedesktop.ScreenSaver",
+                "GetActive",
+            )
+            reply = bus.call(msg, QDBus.CallMode.Block, 200)
+            if reply.type() == QDBusMessage.MessageType.ReplyMessage and reply.arguments():
+                return bool(reply.arguments()[0])
+        except Exception:  # noqa: BLE001 — sonde non bloquante
+            return False
+        return False
 
     @Slot()
     def start(self) -> None:  # noqa: N802
         if self.state is not State.IDLE:
+            return
+        if self._is_session_locked():
+            log.info("Démarrage ignoré : session verrouillée")
             return
         try:
             self.recorder.start()
@@ -221,10 +351,16 @@ class Daemon(QObject):
     def stop(self) -> None:  # noqa: N802
         if self.state is not State.RECORDING:
             return
+        self._stop_hold_watch()
         self._ui_timer.stop()
         self.recorder.stop()
         audio = self.recorder.frames_array()
         duration = self.recorder.duration()
+        if duration < 0.25 or getattr(audio, "size", 0) == 0:
+            log.info("Enregistrement trop court (%.2f s), ignoré", duration)
+            self._set_state(State.IDLE)
+            return
+        log.info("Arrêt de l'enregistrement (%.2f s) → transcription", duration)
         self._set_state(State.TRANSCRIBING)
         if self.cfg.get_bool("alert_sound"):
             jouer_son("device-removed")
@@ -240,50 +376,98 @@ class Daemon(QObject):
             suffixe += 1
         self.recorder.save_wav(out_path)
         self._worker = TranscriptionWorker(
-            audio, self.cfg.get("model"), self.cfg.get("lang"), self.cfg.get("prompt") or None
+            audio,
+            self.cfg.get("model"),
+            self.cfg.get("lang"),
+            self.cfg.get("prompt") or None,
+            duration=duration,
+            audio_path=out_path,
         )
-        self._worker.finished_ok.connect(lambda texte, duree: self._on_transcribed(texte, duree, duration, out_path))
-        self._worker.failed.connect(self._on_failed)
+        self._worker.finished_ok.connect(self._on_worker_finished)
+        self._worker.failed.connect(self._on_worker_failed)
         # Destruction différée et sûre : attendre finished() (thread terminé),
         # puis deleteLater(), en conservant la référence Python jusqu'à la
         # destruction effective (destroyed) pour éviter un abort PySide6.
         worker = self._worker
         worker.finished.connect(worker.deleteLater)
-        worker.destroyed.connect(lambda: self._retiring_workers.remove(worker))
+        worker.destroyed.connect(self._on_worker_destroyed)
         self._retiring_workers.append(worker)
         worker.start()
 
     @Slot()
     def cancel(self) -> None:  # noqa: N802
+        """Annule la dictée en cours (bouton × de l'overlay, raccourci ou slot D-Bus)."""
         if self.state is State.RECORDING:
+            self._stop_hold_watch()
             self._ui_timer.stop()
             self.recorder.stop()
             self._set_state(State.IDLE)
             self.notify.emit("Dictée", "Dictée annulée", "dialog-cancel")
+            log.info("Enregistrement annulé")
+        elif self.state is State.TRANSCRIBING:
+            if self._worker is not None:
+                self._worker.cancelled = True
+            self._set_state(State.IDLE)
+            self.notify.emit("Dictée", "Transcription annulée", "dialog-cancel")
+            log.info("Transcription annulée")
+
+    @Slot(str, float)
+    def _on_worker_finished(self, texte: str, duree: float) -> None:
+        sender = self.sender()
+        worker = sender if isinstance(sender, TranscriptionWorker) else self._worker
+        if worker is not None and worker.cancelled:
+            if worker.audio_path is not None:
+                worker.audio_path.unlink(missing_ok=True)
+            return
+        duration = worker.duration if worker is not None else 0.0
+        audio_path = worker.audio_path if worker is not None and worker.audio_path is not None else Path()
+        segments = worker.segments if worker is not None else []
+        self._on_transcribed(texte, duree, duration, audio_path, segments)
+
+    @Slot(str)
+    def _on_worker_failed(self, message: str) -> None:
+        sender = self.sender()
+        worker = sender if isinstance(sender, TranscriptionWorker) else self._worker
+        if worker is not None and worker.cancelled:
+            if worker.audio_path is not None:
+                worker.audio_path.unlink(missing_ok=True)
+            return
+        if worker is not None and worker.audio_path is not None:
+            worker.audio_path.unlink(missing_ok=True)
+        self._on_failed(message)
+
+    @Slot(QObject)
+    def _on_worker_destroyed(self, obj: QObject) -> None:
+        self._retiring_workers = [w for w in self._retiring_workers if w is not obj]
 
     def _set_state(self, state: State) -> None:
         self.state = state
         self.stateChanged.emit(state.value)
 
-    def _on_transcribed(self, texte: str, duree: float, duration: float, audio_path: Path) -> None:
+    def _on_transcribed(
+        self,
+        texte: str,
+        duree: float,
+        duration: float,
+        audio_path: Path,
+        segments: list[dict[str, object]] | None = None,
+    ) -> None:
         # Pas de self._worker = None : la destruction du QThread est gérée par
         # la liste _retiring_workers (fin du thread + deleteLater + destroyed).
         self._set_state(State.IDLE)
         if not texte:
             self.notify.emit("Dictée", "Rien entendu", "dialog-information")
             audio_path.unlink(missing_ok=True)
+            log.info("Transcription vide (rien entendu)")
             return
         entry = self.history.add(
             text=texte,
             audio_path=str(audio_path),
             duration_s=duration,
             model=self.cfg.get("model"),
+            segments=segments,
         )
         self.entryAdded.emit(entry.id)
-        if self.cfg.get_bool("copy_to_clipboard"):
-            from dictee_whisper.daemon import paste
-
-            paste.ecrire_presse_papiers(texte.encode("utf-8"))
         if self.cfg.get_bool("auto_paste"):
             coller(
                 texte,
@@ -291,10 +475,19 @@ class Daemon(QObject):
                 restaurer=self.cfg.get_bool("restore_clipboard"),
                 espace_final=self.cfg.get_bool("trailing_space"),
             )
+        if self.cfg.get_bool("copy_to_clipboard"):
+            # APRÈS le collage : coller(..., restaurer=True) réécrit l'ancien
+            # presse-papiers ~0,5 s après le collage ; une copie effectuée
+            # avant serait effacée (ou restaurée par-dessus). Copier en
+            # dernier garantit que le texte dicté reste dans le presse-papiers.
+            from dictee_whisper.daemon import paste
+
+            paste.ecrire_presse_papiers(texte.encode("utf-8"))
         log.info("Transcription OK en %.1f s (entrée #%d)", duree, entry.id)
 
     def _on_failed(self, message: str) -> None:
         self._set_state(State.IDLE)
+        log.warning("Transcription en échec : %s", message)
         self.error.emit(message)
         self.notify.emit("Dictée", f"Erreur : {message}", "dialog-error")
 
@@ -303,6 +496,7 @@ class Daemon(QObject):
     def reloadConfig(self) -> None:  # noqa: N802
         """Recharge dictee.conf (appelé par l'UI après sauvegarde)."""
         self.cfg = Config()
+        self._max_seconds = self.cfg.get_int("max_seconds") or 300
         device = self.cfg.get("microphone") or None
         if device != getattr(self.recorder, "device", None):
             was_running = self.recorder.running
@@ -365,7 +559,17 @@ class Daemon(QObject):
         return json.dumps(
             {
                 "entries": [
-                    [e.id, e.created_at, e.duration_s, e.text, e.model, e.size_bytes, e.audio_path or ""] for e in page
+                    [
+                        e.id,
+                        e.created_at,
+                        e.duration_s,
+                        e.text,
+                        e.model,
+                        e.size_bytes,
+                        e.audio_path or "",
+                        e.segments,
+                    ]
+                    for e in page
                 ],
                 "total_count": len(entries),
                 "total_size": self.history.total_size(),
@@ -406,6 +610,13 @@ class Daemon(QObject):
             if key not in DEFAULTS or not isinstance(value, str):
                 log.warning("applyConfig : clé refusée %r", key)
                 return False
+        if "shortcut_mode" in data and data["shortcut_mode"].strip().lower() not in {"hold", "toggle"}:
+            log.warning("applyConfig : shortcut_mode invalide %r", data["shortcut_mode"])
+            return False
+        for key in ("ptt_key", "cancel_key"):
+            if key in data and not is_valid_key_spec(data[key]):
+                log.warning("applyConfig : %s invalide %r", key, data[key])
+                return False
         cfg = Config()
         for key, value in data.items():
             cfg.set(key, value)
@@ -434,7 +645,38 @@ class Daemon(QObject):
             devices = [devices]
         return json.dumps([{"id": i, "name": str(d.get("name", f"Périphérique {i}"))} for i, d in enumerate(devices)])
 
+    @Slot(result=str)
+    def getShortcutStatus(self) -> str:  # noqa: N802 — marshallé en « s » (JSON)
+        """État courant des raccourcis (evdev + raccourci global KDE)."""
+        key = (self.cfg.get("ptt_key") or "").strip()
+        cancel_key = (self.cfg.get("cancel_key") or "").strip()
+        mode = (self.cfg.get("shortcut_mode", "hold") or "hold").strip().lower()
+        if key and self._ptt is not None and hasattr(self._ptt, "status"):
+            ptt_status = dict(self._ptt.status())
+            backend = "evdev"
+        elif key and not EVDEV_DISPO:
+            ptt_status = {"active": False, "devices": 0, "permission_ok": False, "error": "evdev indisponible"}
+            backend = "unavailable"
+        else:
+            noeuds = sorted(Path("/dev/input").glob("event*"))
+            perm_ok = any(os.access(n, os.R_OK) for n in noeuds) if noeuds else True
+            ptt_status = {"active": False, "devices": 0, "permission_ok": perm_ok, "error": ""}
+            backend = "disabled"
+        payload = {
+            "backend": backend,
+            "active": bool(ptt_status.get("active", False)),
+            "devices": int(ptt_status.get("devices", 0)),
+            "permission_ok": bool(ptt_status.get("permission_ok", True)),
+            "error": str(ptt_status.get("error", "")),
+            "key": key,
+            "cancel_key": cancel_key,
+            "mode": mode,
+            "kde_shortcut": read_kde_shortcut(),
+        }
+        return json.dumps(payload)
+
     def shutdown(self) -> None:
+        self._stop_hold_watch()
         self._ui_timer.stop()
         if self._ptt:
             self._ptt.stop()
@@ -458,11 +700,6 @@ def main() -> int:
 
     logging.basicConfig(level=logging.INFO, format="%(levelname)s %(message)s")
     app = QCoreApplication(sys.argv)
-    daemon = Daemon()
-    # Arrêt propre (systemd envoie SIGTERM) : sinon SQLite non refermé et
-    # threads en cours à l'exit.
-    app.aboutToQuit.connect(daemon.shutdown)
-    signal.signal(signal.SIGTERM, lambda *_: app.quit())
 
     bus = QDBusConnection.sessionBus()
     if not bus.registerService(DBUS_SERVICE):
@@ -474,6 +711,13 @@ def main() -> int:
             return 0
         log.error("Bus de session indisponible : impossible de réserver %s", DBUS_SERVICE)
         return 1
+
+    daemon = Daemon()
+    # Arrêt propre (systemd envoie SIGTERM) : sinon SQLite non refermé et
+    # threads en cours à l'exit.
+    app.aboutToQuit.connect(daemon.shutdown)
+    signal.signal(signal.SIGTERM, lambda *_: app.quit())
+
     # Slots uniquement : les signaux PySide6 sont émis sur le bus sous une
     # interface dérivée du nom Python (bug connu, non résolu), jamais sous
     # l'interface enregistrée — les clients pollent getState() à la place.
@@ -482,6 +726,7 @@ def main() -> int:
     flags = QDBusConnection.RegisterOption.ExportNonScriptableSlots
     if not bus.registerObject(DBUS_OBJECT, DBUS_INTERFACE, daemon, flags):
         log.error("Impossible de publier l'objet %s", DBUS_OBJECT)
+        daemon.shutdown()
         return 1
     log.info("Démon prêt sur %s %s", DBUS_SERVICE, DBUS_OBJECT)
     return app.exec()

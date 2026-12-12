@@ -41,19 +41,27 @@ reprend sa valeur par défaut.
 
 ## Raccourci clavier
 
+La configuration standard des raccourcis se fait directement dans **KDE Plasma**
+(*Configuration du système → Clavier → Raccourcis → « Dictée vocale (Whisper) »*,
+ou via le bouton *Configurer dans Plasma…* dans *Réglages → Général*). Le
+raccourci (`Ctrl+Alt` par défaut) supporte automatiquement les deux modes :
+**appui court** (toggle : 1er appui démarre, 2e appui termine) et **appui
+maintenu** (push-to-talk : termine au relâchement).
+
+Les clés ci-dessous dans `dictee.conf` sont des **options avancées** permettant
+d'activer une écoute directe `evdev` (requiert le groupe `input`), notamment
+pour le mode push-to-talk (`hold`) :
+
 | Clé | Défaut | Description |
 |---|---|---|
-| `ptt_key` | *(vide)* | Touche d'activation, au format evdev : `KEY_F13`… `KEY_F20`. Vide = raccourci clavier direct désactivé. |
+| `ptt_key` | *(vide)* | Touche ou combinaison evdev : `KEY_F13`, `KEY_RIGHTALT`, `KEY_LEFTCTRL+KEY_LEFTALT`… Vide = écoute directe evdev désactivée. |
+| `cancel_key` | *(vide)* | Touche ou combinaison evdev optionnelle pour annuler la dictée en cours (ex. `KEY_ESC`). Vide = désactivé. |
 | `shortcut_mode` | `hold` | `hold` : maintenir la touche (push-to-talk — appui enregistre, relâchement arrête et transcrit). `toggle` : appuyer une fois démarre, ré-appuyer arrête et transcrit. |
-
-Le raccourci est écouté au niveau clavier (evdev) : l'utilisateur doit
-appartenir au groupe `input`. L'alternative kglobalaccel (raccourci Plasma sur
-la commande `dictee toggle`) reste disponible et indépendante.
 
 ## Exemple
 
 ```ini
-[General]
+[main]
 model = small
 lang = fr
 compute_type = int8
@@ -70,6 +78,7 @@ notify_when = not_focused
 theme = system
 microphone =
 ptt_key = KEY_F13
+cancel_key = KEY_ESC
 shortcut_mode = toggle
 tray_icon = 1
 ```

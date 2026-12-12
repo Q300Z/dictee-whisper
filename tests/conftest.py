@@ -38,7 +38,7 @@ import pytest  # noqa: E402
 from PySide6.QtWidgets import QApplication  # noqa: E402
 
 
-@pytest.fixture(scope="session")
+@pytest.fixture(scope="session", autouse=True)
 def qt_app() -> Iterator[QApplication]:
     """Application Qt unique pour toute la session de tests."""
     app = QApplication.instance() or QApplication([])

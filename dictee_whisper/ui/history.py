@@ -15,15 +15,18 @@ vient de se terminer (état → idle).
 
 from __future__ import annotations
 
+import html
 import logging
 import shutil
+import wave
 import zipfile
 from collections.abc import Callable
 from datetime import datetime
 from pathlib import Path
 
-from PySide6.QtCore import QEvent, QLocale, QProcess, Qt, QTimer, QUrl, Signal, Slot
-from PySide6.QtGui import QIcon
+import numpy as np
+from PySide6.QtCore import QEvent, QLocale, QProcess, QRectF, Qt, QTimer, QUrl, Signal, Slot
+from PySide6.QtGui import QColor, QIcon, QMouseEvent, QPainter, QPaintEvent, QPalette, QTextCharFormat, QTextCursor
 from PySide6.QtMultimedia import QAudioOutput, QMediaPlayer
 from PySide6.QtWidgets import (
     QApplication,
@@ -77,6 +80,300 @@ def _extrait(texte: str, max_caracteres: int = 240) -> str:
     return texte[:max_caracteres].rstrip() + "…"
 
 
+def detect_speech_intervals_wav(audio_path: str | Path, duration_s: float = 0.0) -> list[dict[str, object]]:
+    """Détecte les plages de parole dans un WAV PCM 16 bits (repli pour anciens enregistrements)."""
+    chemin = Path(audio_path)
+    if not chemin.is_file():
+        return []
+    try:
+        with wave.open(str(chemin), "rb") as wav:
+            rate = wav.getframerate()
+            channels = wav.getnchannels()
+            width = wav.getsampwidth()
+            nframes = wav.getnframes()
+            if rate <= 0 or channels <= 0 or width != 2 or nframes <= 0:
+                return []
+            brut = wav.readframes(nframes)
+    except (OSError, wave.Error):
+        return []
+
+    samples = np.frombuffer(brut, dtype=np.int16).astype(np.float32) / 32768.0
+    if channels > 1:
+        usable = (samples.size // channels) * channels
+        samples = samples[:usable].reshape(-1, channels).mean(axis=1)
+    if samples.size == 0:
+        return []
+
+    block = max(1, int(rate * 0.05))
+    nb_blocks = samples.size // block
+    if nb_blocks == 0:
+        return []
+    rms = np.sqrt(np.mean(samples[: nb_blocks * block].reshape(nb_blocks, block) ** 2, axis=1))
+    peak = float(np.max(rms))
+    if peak < 0.015:
+        return []
+    threshold = max(0.015, 0.18 * peak)
+    actifs = rms >= threshold
+
+    bruts: list[tuple[float, float]] = []
+    debut: int | None = None
+    for idx, flag in enumerate(actifs):
+        if flag and debut is None:
+            debut = idx
+        elif not flag and debut is not None:
+            bruts.append((debut * 0.05, idx * 0.05))
+            debut = None
+    if debut is not None:
+        bruts.append((debut * 0.05, nb_blocks * 0.05))
+    if not bruts:
+        return []
+
+    fusionnes: list[list[float]] = [[bruts[0][0], bruts[0][1]]]
+    for s, e in bruts[1:]:
+        if s - fusionnes[-1][1] < 0.25:
+            fusionnes[-1][1] = e
+        else:
+            fusionnes.append([s, e])
+
+    max_dur = duration_s if duration_s > 0 else (samples.size / rate)
+    return [{"start": round(s, 2), "end": round(min(e, max_dur), 2), "text": ""} for s, e in fusionnes]
+
+
+def build_segment_spans(texte: str, segments: list[dict[str, object]]) -> list[tuple[float, float, int, int]]:
+    """Associe chaque segment horodaté à sa plage de caractères dans le texte normalisé."""
+    norm = " ".join(texte.split())
+    if not norm or not segments:
+        return []
+
+    has_text = any(str(seg.get("text", "")).strip() for seg in segments)
+    spans: list[tuple[float, float, int, int]] = []
+    if has_text:
+        cursor = 0
+        norm_lower = norm.lower()
+        for seg in segments:
+            start = float(seg.get("start", 0.0))  # type: ignore[arg-type]
+            end = max(start, float(seg.get("end", start)))  # type: ignore[arg-type]
+            seg_txt = " ".join(str(seg.get("text", "")).split())
+            if not seg_txt:
+                continue
+            pos = norm.find(seg_txt, cursor)
+            if pos < 0:
+                pos = norm_lower.find(seg_txt.lower(), cursor)
+            if pos >= 0:
+                spans.append((start, end, pos, pos + len(seg_txt)))
+                cursor = pos + len(seg_txt)
+        return spans
+
+    # Repli sans texte par segment : répartition proportionnelle sur la durée des plages.
+    durs = [max(0.05, float(seg.get("end", 0.0)) - float(seg.get("start", 0.0))) for seg in segments]  # type: ignore[arg-type]
+    total_dur = sum(durs)
+    total_chars = len(norm)
+    acc = 0.0
+    for seg, dur in zip(segments, durs, strict=False):
+        start = float(seg.get("start", 0.0))  # type: ignore[arg-type]
+        end = max(start, float(seg.get("end", start)))  # type: ignore[arg-type]
+        c0 = int(round((acc / total_dur) * total_chars))
+        acc += dur
+        c1 = int(round((acc / total_dur) * total_chars))
+        if c1 > c0:
+            spans.append((start, end, c0, c1))
+    return spans
+
+
+def highlight_summary_html(
+    texte: str,
+    char_start: int,
+    char_end: int,
+    bg_hex: str,
+    fg_hex: str,
+    max_len: int = 240,
+) -> str:
+    """Construit un extrait HTML sécurisé avec le passage ``[char_start, char_end)`` surligné."""
+    norm = " ".join(texte.split())
+    if not norm:
+        return ""
+    c0 = max(0, min(char_start, len(norm)))
+    c1 = max(c0, min(char_end, len(norm)))
+
+    if len(norm) <= max_len or c1 <= max_len:
+        win_start = 0
+        win_end = min(len(norm), max_len)
+    else:
+        center = (c0 + c1) // 2
+        win_start = max(0, center - max_len // 2)
+        win_end = min(len(norm), win_start + max_len)
+        if win_end - win_start < max_len:
+            win_start = max(0, win_end - max_len)
+
+    prefix = "…" if win_start > 0 else ""
+    suffix = "…" if win_end < len(norm) else ""
+    s0 = max(win_start, c0)
+    s1 = min(win_end, c1)
+
+    avant = html.escape(norm[win_start:s0])
+    cible = html.escape(norm[s0:s1])
+    apres = html.escape(norm[s1:win_end])
+    if cible:
+        return f'{prefix}{avant}<span style="background-color:{bg_hex}; color:{fg_hex};">{cible}</span>{apres}{suffix}'
+    return f"{prefix}{html.escape(norm[win_start:win_end])}{suffix}"
+
+
+class _AudioSeekBar(QWidget):
+    """Barre de progression interactive avec zones de paroles surlignées et survol."""
+
+    seekRequested = Signal(int)
+    segmentHovered = Signal(int)
+    hoverTimeChanged = Signal(float)
+
+    def __init__(self, parent: QWidget | None = None) -> None:
+        super().__init__(parent)
+        self.setFixedHeight(24)
+        self.setMouseTracking(True)
+        self.setCursor(Qt.CursorShape.PointingHandCursor)
+        self._duration_ms = 0
+        self._position_ms = 0
+        self._segments: list[tuple[float, float, str]] = []
+        self._hovered_idx = -1
+        self._hover_ratio = -1.0
+        self._dragging = False
+
+    def set_duration_ms(self, ms: int) -> None:
+        self._duration_ms = max(0, ms)
+        self.update()
+
+    def set_position_ms(self, ms: int) -> None:
+        self._position_ms = max(0, ms)
+        self.update()
+
+    def set_segments(self, segments: list[dict[str, object]]) -> None:
+        parsed: list[tuple[float, float, str]] = []
+        for seg in segments:
+            start = float(seg.get("start", 0.0))  # type: ignore[arg-type]
+            end = max(start, float(seg.get("end", start)))  # type: ignore[arg-type]
+            parsed.append((start, end, str(seg.get("text", "")).strip()))
+        self._segments = parsed
+        self.update()
+
+    def _ratio_to_ms(self, x: float) -> int:
+        if self._duration_ms <= 0 or self.width() <= 0:
+            return 0
+        ratio = max(0.0, min(1.0, x / self.width()))
+        return int(round(ratio * self._duration_ms))
+
+    def _find_segment(self, t_s: float) -> int:
+        best_idx = -1
+        best_dist = float("inf")
+        for idx, (s, e, _txt) in enumerate(self._segments):
+            if s - 0.25 <= t_s <= e + 0.25:
+                center = (s + e) / 2.0
+                dist = abs(t_s - center)
+                if dist < best_dist:
+                    best_dist = dist
+                    best_idx = idx
+        return best_idx
+
+    def _update_hover(self, x: float) -> None:
+        w = max(1, self.width())
+        ratio = max(0.0, min(1.0, x / w))
+        self._hover_ratio = ratio
+        dur_s = self._duration_ms / 1000.0
+        t_s = ratio * dur_s if dur_s > 0 else -1.0
+        idx = self._find_segment(t_s) if t_s >= 0 else -1
+        if idx != self._hovered_idx:
+            self._hovered_idx = idx
+            self.segmentHovered.emit(idx)
+        self.hoverTimeChanged.emit(t_s)
+        if t_s >= 0:
+            tip = _fmt_duree(t_s)
+            if 0 <= idx < len(self._segments) and self._segments[idx][2]:
+                tip = f"{tip} — {self._segments[idx][2]}"
+            self.setToolTip(tip)
+        self.update()
+
+    def mousePressEvent(self, event: QMouseEvent) -> None:  # noqa: N802
+        if event.button() == Qt.MouseButton.LeftButton:
+            self._dragging = True
+            pos_ms = self._ratio_to_ms(event.position().x())
+            self._position_ms = pos_ms
+            self.seekRequested.emit(pos_ms)
+            self.update()
+            event.accept()
+            return
+        super().mousePressEvent(event)
+
+    def mouseMoveEvent(self, event: QMouseEvent) -> None:  # noqa: N802
+        x = event.position().x()
+        self._update_hover(x)
+        if self._dragging:
+            pos_ms = self._ratio_to_ms(x)
+            self._position_ms = pos_ms
+            self.seekRequested.emit(pos_ms)
+            self.update()
+        event.accept()
+
+    def mouseReleaseEvent(self, event: QMouseEvent) -> None:  # noqa: N802
+        if event.button() == Qt.MouseButton.LeftButton and self._dragging:
+            self._dragging = False
+            event.accept()
+            return
+        super().mouseReleaseEvent(event)
+
+    def leaveEvent(self, event: QEvent) -> None:  # noqa: N802
+        self._hover_ratio = -1.0
+        if self._hovered_idx != -1:
+            self._hovered_idx = -1
+            self.segmentHovered.emit(-1)
+        self.hoverTimeChanged.emit(-1.0)
+        self.update()
+        super().leaveEvent(event)
+
+    def paintEvent(self, _event: QPaintEvent) -> None:  # noqa: N802
+        p = QPainter(self)
+        p.setRenderHint(QPainter.RenderHint.Antialiasing)
+        w = float(self.width())
+        h = float(self.height())
+        rail_h = 8.0
+        rail_y = (h - rail_h) / 2.0
+
+        pal = self.palette()
+        bg = QColor(pal.color(QPalette.ColorRole.Mid))
+        bg.setAlpha(75)
+        p.setPen(Qt.PenStyle.NoPen)
+        p.setBrush(bg)
+        p.drawRoundedRect(QRectF(0.0, rail_y, w, rail_h), 4.0, 4.0)
+
+        accent = QColor(pal.color(QPalette.ColorRole.Highlight))
+        dur_s = self._duration_ms / 1000.0
+        if dur_s > 0 and self._segments:
+            for idx, (s, e, _txt) in enumerate(self._segments):
+                x0 = max(0.0, min(w, (s / dur_s) * w))
+                x1 = max(x0 + 2.0, min(w, (e / dur_s) * w))
+                col = QColor(accent)
+                col.setAlpha(210 if idx == self._hovered_idx else 115)
+                p.setBrush(col)
+                p.drawRoundedRect(QRectF(x0, rail_y - 1.0, x1 - x0, rail_h + 2.0), 3.0, 3.0)
+
+        if self._duration_ms > 0:
+            prog = max(0.0, min(1.0, self._position_ms / self._duration_ms))
+            px = prog * w
+            if px > 0.5:
+                prog_col = QColor(accent)
+                prog_col.setAlpha(220)
+                p.setBrush(prog_col)
+                p.drawRoundedRect(QRectF(0.0, rail_y, px, rail_h), 4.0, 4.0)
+            p.setBrush(accent)
+            kx = max(5.0, min(w - 5.0, px))
+            p.drawEllipse(QRectF(kx - 5.0, h / 2.0 - 5.0, 10.0, 10.0))
+
+        if 0.0 <= self._hover_ratio <= 1.0:
+            hx = self._hover_ratio * w
+            repere = QColor(pal.color(QPalette.ColorRole.Text))
+            repere.setAlpha(150)
+            p.setBrush(repere)
+            p.drawRect(QRectF(hx - 0.5, rail_y - 3.0, 1.0, rail_h + 6.0))
+        p.end()
+
+
 class _Ligne(QFrame):
     """Fine ligne de séparation entre deux entrées (maquette : « divide-y »)."""
 
@@ -88,10 +385,11 @@ class _Ligne(QFrame):
 
 
 class _EntryCard(QFrame):
-    """Carte d'une entrée : texte dépliable, méta-données, actions."""
+    """Carte d'une entrée : texte dépliable, barre lecteur audio, méta-données, actions."""
 
     copyRequested = Signal(int, str)
     playRequested = Signal(int, str)  # id, chemin audio
+    seekRequested = Signal(int, int)  # id, position ms
     deleteRequested = Signal(int)
     exportRequested = Signal(int, str, str, str)  # id, format (txt/wav/zip), texte, audio
     shareRequested = Signal(int, str)  # id, chemin audio (KDE Connect)
@@ -99,7 +397,17 @@ class _EntryCard(QFrame):
     def __init__(self, entry: list, parent: QWidget | None = None) -> None:
         super().__init__(parent)
         self._entry = entry
-        entry_id, _date_iso, duree_s, texte, _modele, octets, audio = entry
+        entry_id, _date_iso, duree_s, texte, _modele, octets, audio = entry[:7]
+        raw_segments = entry[7] if len(entry) > 7 and isinstance(entry[7], list) else []
+        self._raw_text = str(texte)
+        self._duree_s = float(duree_s)
+        self._audio_path = str(audio)
+        self._segments: list[dict[str, object]] = list(raw_segments)
+        self._speech_checked = bool(self._segments)
+        self._spans = build_segment_spans(self._raw_text, self._segments)
+        self._hovered_idx = -1
+        self._hover_t_s = -1.0
+
         self.setObjectName("entryCard")
         self.setFrameShape(QFrame.Shape.StyledPanel)
         self.setSizePolicy(QSizePolicy.Policy.Preferred, QSizePolicy.Policy.Maximum)
@@ -108,7 +416,8 @@ class _EntryCard(QFrame):
         layout.setContentsMargins(14, 12, 14, 12)
         layout.setSpacing(6)
 
-        self._texte = QLabel(_extrait(texte))  # extrait tronqué ; copie = texte complet
+        self._texte = QLabel(_extrait(self._raw_text))  # extrait tronqué ; copie = texte complet
+        self._texte.setTextFormat(Qt.TextFormat.PlainText)
         self._texte.setWordWrap(True)
         self._texte.setTextInteractionFlags(Qt.TextInteractionFlag.TextSelectableByMouse)
         # Lisibilité (réunions longues) : bouton « déplier » = transcription complète
@@ -127,11 +436,35 @@ class _EntryCard(QFrame):
         # Transcription complète (masquée tant que la carte n'est pas dépliée).
         self._plein = QTextEdit()
         self._plein.setReadOnly(True)  # sélection/copie du texte intégral possibles
-        self._plein.setPlainText(texte)
+        self._plein.setPlainText(self._raw_text)
         self._plein.setToolTip("Transcription complète (sélectionnable)")
         self._plein.setMaximumHeight(280)  # au-delà : défilement interne à la carte
         self._plein.setVisible(False)
         layout.addWidget(self._plein)
+
+        # Barre lecteur audio (affichée pendant la lecture/pause de cette entrée).
+        self._player_bar = QWidget()
+        pb_layout = QHBoxLayout(self._player_bar)
+        pb_layout.setContentsMargins(0, 2, 0, 2)
+        pb_layout.setSpacing(8)
+        self._lbl_pos = QLabel("00:00")
+        self._seek_bar = _AudioSeekBar()
+        self._seek_bar.set_duration_ms(int(round(self._duree_s * 1000)))
+        self._seek_bar.set_segments(self._segments)
+        self._seek_bar.seekRequested.connect(lambda ms: self.seekRequested.emit(entry_id, ms))
+        self._seek_bar.segmentHovered.connect(self._on_segment_hovered)
+        self._seek_bar.hoverTimeChanged.connect(self._on_hover_time)
+        self._lbl_dur = QLabel(_fmt_duree(self._duree_s))
+        pb_layout.addWidget(self._lbl_pos)
+        pb_layout.addWidget(self._seek_bar, 1)
+        pb_layout.addWidget(self._lbl_dur)
+        self._player_bar.setVisible(False)
+        layout.addWidget(self._player_bar)
+
+        self._copy_timer = QTimer(self)
+        self._copy_timer.setSingleShot(True)
+        self._copy_timer.setInterval(1200)
+        self._copy_timer.timeout.connect(lambda: self._bouton_copier.setIcon(QIcon.fromTheme("edit-copy")))
 
         meta = QHBoxLayout()
         meta.setSpacing(6)
@@ -207,14 +540,78 @@ class _EntryCard(QFrame):
 
     def setPlaying(self, actif: bool) -> None:  # noqa: N802 — convenu Qt
         """Bascule l'icône du bouton « lire » (lecture/pause)."""
-        self._bouton_lire.setIcon(QIcon.fromTheme("media-playback-pause" if actif else "media-playback-start"))
-        self._bouton_lire.setToolTip("Pause" if actif else "Lire l'enregistrement")
+        self.setPlaybackState(actif, actif)
+
+    def setPlaybackState(self, active: bool, playing: bool) -> None:  # noqa: N802
+        """Affiche la barre lecteur quand la carte est active et ajuste Play/Pause."""
+        if active and not self._speech_checked and self._audio_path:
+            self._speech_checked = True
+            self._segments = detect_speech_intervals_wav(self._audio_path, self._duree_s)
+            self._spans = build_segment_spans(self._raw_text, self._segments)
+            self._seek_bar.set_segments(self._segments)
+        self._player_bar.setVisible(active)
+        if not active:
+            self._on_hover_time(-1.0)
+        self._bouton_lire.setIcon(QIcon.fromTheme("media-playback-pause" if playing else "media-playback-start"))
+        self._bouton_lire.setToolTip("Pause" if playing else "Lire l'enregistrement")
+
+    def setPlaybackProgress(self, pos_ms: int, dur_ms: int) -> None:  # noqa: N802
+        effective_dur = dur_ms if dur_ms > 0 else int(round(self._duree_s * 1000))
+        self._seek_bar.set_duration_ms(effective_dur)
+        self._seek_bar.set_position_ms(pos_ms)
+        self._lbl_pos.setText(_fmt_duree(pos_ms / 1000.0))
+        self._lbl_dur.setText(_fmt_duree(effective_dur / 1000.0))
+
+    def _on_segment_hovered(self, idx: int) -> None:
+        self._hovered_idx = idx
+        self._maj_surlignage()
+
+    def _on_hover_time(self, t_s: float) -> None:
+        self._hover_t_s = t_s
+        if t_s < 0:
+            self._hovered_idx = -1
+        self._maj_surlignage()
+
+    def _maj_surlignage(self) -> None:
+        c0 = c1 = -1
+        if 0 <= self._hovered_idx < len(self._spans):
+            _, _, c0, c1 = self._spans[self._hovered_idx]
+        elif self._hover_t_s >= 0 and self._duree_s > 0 and self._raw_text:
+            norm_len = len(" ".join(self._raw_text.split()))
+            ratio = max(0.0, min(1.0, self._hover_t_s / self._duree_s))
+            center = int(round(ratio * norm_len))
+            c0 = max(0, center - 20)
+            c1 = min(norm_len, center + 20)
+
+        if c0 >= 0 and c1 > c0:
+            pal = self.palette()
+            bg_hex = pal.color(QPalette.ColorRole.Highlight).name()
+            fg_hex = pal.color(QPalette.ColorRole.HighlightedText).name()
+            self._texte.setTextFormat(Qt.TextFormat.RichText)
+            self._texte.setText(highlight_summary_html(self._raw_text, c0, c1, bg_hex, fg_hex))
+            if self._plein.isVisible():
+                sel = QTextEdit.ExtraSelection()
+                fmt = QTextCharFormat()
+                fmt.setBackground(pal.color(QPalette.ColorRole.Highlight))
+                fmt.setForeground(pal.color(QPalette.ColorRole.HighlightedText))
+                sel.format = fmt
+                cursor = self._plein.textCursor()
+                raw_len = len(self._plein.toPlainText())
+                cursor.setPosition(min(c0, raw_len))
+                cursor.setPosition(min(c1, raw_len), QTextCursor.MoveMode.KeepAnchor)
+                sel.cursor = cursor
+                self._plein.setExtraSelections([sel])
+                self._plein.setTextCursor(cursor)
+                self._plein.ensureCursorVisible()
+        else:
+            self._texte.setTextFormat(Qt.TextFormat.PlainText)
+            self._texte.setText(_extrait(self._raw_text))
+            self._plein.setExtraSelections([])
 
     def flasher_copie(self) -> None:
         """Retour visuel après copie (maquette : icône « coché » pendant ~1,2 s)."""
-        bouton = self._bouton_copier
-        bouton.setIcon(QIcon.fromTheme("emblem-default"))
-        QTimer.singleShot(1200, lambda: bouton.setIcon(QIcon.fromTheme("edit-copy")))
+        self._bouton_copier.setIcon(QIcon.fromTheme("emblem-default"))
+        self._copy_timer.start()
 
     def _basculer_texte(self) -> None:
         """Déplie/réduit la transcription complète dans la carte (maquette : expand_more)."""
@@ -261,8 +658,13 @@ class HistoryWindow(QWidget):
         self._audio_output = QAudioOutput(self)
         self._player = QMediaPlayer(self)
         self._player.setAudioOutput(self._audio_output)
+        self._last_pos_ms = 0
+        self._last_dur_ms = 0
         # PySide6 n'expose pas « endOfMedia » : passer par mediaStatusChanged.
         self._player.mediaStatusChanged.connect(self._on_media_status)
+        self._player.positionChanged.connect(self._on_position_changed)
+        self._player.durationChanged.connect(self._on_duration_changed)
+        self._player.playbackStateChanged.connect(lambda _s: self._maj_icone_lecture())
 
         self.setWindowTitle("Historique des dictées")
         self.resize(760, 580)
@@ -360,7 +762,7 @@ class HistoryWindow(QWidget):
         if not isinstance(data, dict) or not isinstance(data.get("entries"), list):
             log.warning("Réponse getHistory inattendue : %r", data)
             return
-        entries = [e for e in data["entries"] if isinstance(e, list) and len(e) == 7]
+        entries = [e for e in data["entries"] if isinstance(e, list) and len(e) >= 7]
         # Arrêter la lecture si l'entrée en cours a disparu de la page.
         if self._playing_id is not None and self._playing_id not in {e[0] for e in entries}:
             self._stop_play()
@@ -383,11 +785,14 @@ class HistoryWindow(QWidget):
             carte = _EntryCard(entry, self._page)
             carte.copyRequested.connect(self._on_copy)
             carte.playRequested.connect(self._on_play)
+            carte.seekRequested.connect(self._on_seek)
             carte.deleteRequested.connect(self._on_delete)
             carte.exportRequested.connect(self._on_export)
             carte.shareRequested.connect(self._on_share)
             if self._playing_id == entry[0]:
-                carte.setPlaying(True)
+                playing = self._player.playbackState() == QMediaPlayer.PlaybackState.PlayingState
+                carte.setPlaybackState(True, playing)
+                carte.setPlaybackProgress(self._last_pos_ms, self._last_dur_ms)
             self._layout_page.insertWidget(self._layout_page.count() - 1, carte)
             if index < len(entries) - 1:
                 # Ligne légère entre les entrées (au lieu d'un simple espace).
@@ -444,17 +849,45 @@ class HistoryWindow(QWidget):
         if status == QMediaPlayer.MediaStatus.EndOfMedia:
             # Relecture depuis le début au prochain clic.
             self._player.setPosition(0)
+            self._last_pos_ms = 0
             self._maj_icone_lecture()
 
-    def _maj_icone_lecture(self) -> None:
-        """Met à jour l'icône play/pause de la carte en cours de lecture."""
+    def _on_position_changed(self, pos_ms: int) -> None:
+        self._last_pos_ms = pos_ms
+        self._maj_progression_lecture()
+
+    def _on_duration_changed(self, dur_ms: int) -> None:
+        self._last_dur_ms = dur_ms
+        self._maj_progression_lecture()
+
+    def _on_seek(self, entry_id: int, pos_ms: int) -> None:
+        if entry_id != self._playing_id:
+            return
+        self._last_pos_ms = pos_ms
+        self._player.setPosition(pos_ms)
+        self._maj_progression_lecture()
+
+    def _maj_progression_lecture(self) -> None:
+        if self._playing_id is None:
+            return
         for carte in self._page.findChildren(_EntryCard):
-            carte.setPlaying(carte.entry_id == self._playing_id)
+            if carte.entry_id == self._playing_id:
+                carte.setPlaybackProgress(self._last_pos_ms, self._last_dur_ms)
+                break
+
+    def _maj_icone_lecture(self) -> None:
+        """Met à jour l'icône play/pause et la barre lecteur de la carte active."""
+        playing = self._player.playbackState() == QMediaPlayer.PlaybackState.PlayingState
+        for carte in self._page.findChildren(_EntryCard):
+            active = carte.entry_id == self._playing_id
+            carte.setPlaybackState(active, active and playing)
 
     def _stop_play(self) -> None:
         if self._playing_id is not None:
             self._player.stop()
             self._playing_id = None
+            self._last_pos_ms = 0
+            self._last_dur_ms = 0
             self._maj_icone_lecture()
 
     @Slot(int, str, str, str)
