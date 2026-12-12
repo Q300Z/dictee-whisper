@@ -82,3 +82,13 @@ def test_render_status_icon_tailles_et_palette_clair_sombre() -> None:
     assert c_sombre.alpha() == 255
     assert c_clair.name() == "#232629"
     assert c_sombre.name() == "#eff0f1"
+
+
+def test_tray_icon_pixmap_sni_tailles_nettes() -> None:
+    icone = icons.tray_icon("idle")
+    assert not icone.isNull()
+    assert icone.name() == ""  # force l'envoi IconPixmap (pas IconName) sur SNI
+    for taille in (16, 22, 32, 44):
+        pix = icone.pixmap(QSize(taille, taille))
+        assert pix.width() == taille
+        assert pix.height() == taille

@@ -7,7 +7,8 @@ import types
 from pathlib import Path
 
 import pytest
-from PySide6.QtWidgets import QApplication
+from PySide6.QtCore import QPoint, QSize
+from PySide6.QtWidgets import QApplication, QPushButton, QScrollArea
 
 from dictee_whisper import installer
 from dictee_whisper.ui.settings import SettingsWindow
@@ -57,6 +58,7 @@ def test_settings_sans_page_raccourcis_et_preserve_cfg() -> None:
 
     onglets = [win._sidebar.item(i).text() for i in range(win._sidebar.count())]  # noqa: SLF001
     assert onglets == ["Général", "Modèles"]
+    assert win._sidebar.iconSize() == QSize(22, 22)  # noqa: SLF001
     assert win._btn_raccourcis_plasma.text() == "Configurer dans Plasma…"  # noqa: SLF001
 
     win._on_config(
@@ -73,6 +75,27 @@ def test_settings_sans_page_raccourcis_et_preserve_cfg() -> None:
     assert collecte["shortcut_mode"] == "toggle"
 
 
+def test_settings_page_general_sans_debordement_horizontal() -> None:
+    _app = QApplication.instance() or QApplication([])
+    win = SettingsWindow(FauxClient())
+    win.resize(780, 620)
+    win.show()
+    QApplication.processEvents()
+
+    page = win._stack.widget(0)  # noqa: SLF001
+    assert isinstance(page, QScrollArea)
+    contenu = page.widget()
+    assert contenu is not None
+    assert contenu.sizeHint().width() <= page.viewport().width()
+
+    bouton_test = next(b for b in win.findChildren(QPushButton) if b.text() == "Tester")
+    top_left = bouton_test.mapTo(page.viewport(), QPoint(0, 0))
+    bottom_right = bouton_test.mapTo(page.viewport(), QPoint(bouton_test.width() - 1, bouton_test.height() - 1))
+    assert page.viewport().rect().contains(top_left)
+    assert page.viewport().rect().contains(bottom_right)
+    win.close()
+
+
 def test_installer_setup_systemd_dbus_coupling(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
     service_dir = tmp_path / "systemd"
     apps_dir = tmp_path / "apps"
@@ -82,6 +105,7 @@ def test_installer_setup_systemd_dbus_coupling(tmp_path: Path, monkeypatch: pyte
     monkeypatch.setattr(installer, "APPS_DIR", apps_dir)
     monkeypatch.setattr(installer, "DBUS_SERVICES_DIR", dbus_dir)
     monkeypatch.setattr(installer, "ICONS_DIR", icons_dir)
+    monkeypatch.setattr(installer, "CONFIG_FILE", tmp_path / "dictee.conf")
     monkeypatch.setattr(installer, "_binaire", lambda nom: f"/usr/local/bin/{nom}")
     monkeypatch.setattr(installer, "_verifier_prerequis", lambda: None)
     monkeypatch.setattr(installer, "_enregistrer_raccourci_kde", lambda: None)
@@ -113,3 +137,23 @@ def test_installer_setup_systemd_dbus_coupling(tmp_path: Path, monkeypatch: pyte
             svg_path = icons_dir / f"{size}x{size}" / "status" / f"dictee-whisper-{state}-symbolic.svg"
             assert svg_path.is_file()
             assert "current-color-scheme" in svg_path.read_text(encoding="utf-8")
+
+
+def test_nettoyer_cancel_key_conflit(tmp_path: Path) -> None:
+    from dictee_whisper.config import Config
+
+    conf = tmp_path / "dictee.conf"
+    cfg = Config(conf)
+    cfg.set("ptt_key", "KEY_LEFTCTRL+KEY_LEFTALT")
+    cfg.set("cancel_key", "KEY_LEFTCTRL")
+    cfg.save()
+
+    installer._nettoyer_cancel_key_conflit(conf)  # noqa: SLF001
+    assert Config(conf).get("cancel_key") == ""
+
+    # Un cancel_key distinct (KEY_ESC) est préservé.
+    cfg2 = Config(conf)
+    cfg2.set("cancel_key", "KEY_ESC")
+    cfg2.save()
+    installer._nettoyer_cancel_key_conflit(conf)  # noqa: SLF001
+    assert Config(conf).get("cancel_key") == "KEY_ESC"

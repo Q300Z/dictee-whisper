@@ -97,6 +97,16 @@ def is_valid_key_spec(key_spec: str) -> bool:
     return True
 
 
+def keys_overlap_cancel(ptt_spec: str, cancel_spec: str) -> bool:
+    """True si ``cancel_spec`` est un sous-ensemble de ``ptt_spec`` (collision garantie)."""
+    if not EVDEV_DISPO or not ptt_spec.strip() or not cancel_spec.strip():
+        return False
+    try:
+        return set(parse_key_spec(cancel_spec)).issubset(parse_key_spec(ptt_spec))
+    except (ValueError, RuntimeError):
+        return False
+
+
 class PTTListener(QObject):
     """Écoute une touche ou combinaison clavier ; annonce les événements par signaux Qt.
 
@@ -127,6 +137,14 @@ class PTTListener(QObject):
         self._cancel_keys: frozenset[int] = (
             frozenset(parse_key_spec(self.cancel_key_name)) if self.cancel_key_name else frozenset()
         )
+        if self._cancel_keys and self._cancel_keys.issubset(self._key_set):
+            log.warning(
+                "cancel_key (%s) chevauche ptt_key (%s) : touche d'annulation désactivée",
+                self.cancel_key_name,
+                self.key_name,
+            )
+            self.cancel_key_name = ""
+            self._cancel_keys = frozenset()
         self._watched_keys: frozenset[int] = self._key_set | self._cancel_keys
 
         self.mode = mode if mode in ("hold", "toggle") else "hold"
@@ -221,15 +239,15 @@ class PTTListener(QObject):
         if event.value == 1:  # appui (la répétition auto arrive en value == 2 : ignorée)
             self._pressed_by_fd.setdefault(fd, set()).add(event.code)
             pressed = self._pressed_union()
-            if self._cancel_keys and self._cancel_keys.issubset(pressed) and not self._cancel_down:
-                self._cancel_down = True
-                self.cancelled.emit()
             if self._key_set.issubset(pressed) and not self._down:
                 self._down = True
                 if self.mode == "toggle":
                     self.pressed.emit()
                 else:
                     self.started.emit()
+            elif self._cancel_keys and self._cancel_keys.issubset(pressed) and not self._cancel_down:
+                self._cancel_down = True
+                self.cancelled.emit()
         elif event.value == 0:  # relâchement
             if fd in self._pressed_by_fd:
                 self._pressed_by_fd[fd].discard(event.code)

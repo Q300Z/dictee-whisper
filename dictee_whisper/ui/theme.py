@@ -17,6 +17,11 @@ import configparser
 from pathlib import Path
 
 KDEGLOBALS = Path.home() / ".config" / "kdeglobals"
+PLASMARC = Path.home() / ".config" / "plasmarc"
+PLASMA_THEME_DIRS: tuple[Path, ...] = (
+    Path.home() / ".local" / "share" / "plasma" / "desktoptheme",
+    Path("/usr/share/plasma/desktoptheme"),
+)
 
 # Repli : Breeze Light (valeurs des maquettes Stitch).
 FALLBACK: dict[str, str] = {
@@ -75,6 +80,32 @@ def system_style() -> str | None:
     return parser.get("General", "style", fallback=None) or None
 
 
+def _lire_roles(chemin: Path, base: dict[str, str]) -> None:
+    """Met à jour ``base`` avec les rôles ``[Colors:*]`` présents dans ``chemin``."""
+    if not chemin.is_file():
+        return
+    parser = configparser.ConfigParser(interpolation=None, strict=False)
+    try:
+        parser.read(chemin, encoding="utf-8")
+    except (OSError, configparser.Error):
+        return
+    for role, (section, key) in _ROLES.items():
+        if parser.has_section(section):
+            value = _to_hex(parser.get(section, key, fallback=""))
+            if value:
+                base[role] = value
+
+
+def _completer_derivees(base: dict[str, str]) -> dict[str, str]:
+    palette = dict(base)
+    # Couleurs dérivées : une règle unique, valable clair comme sombre.
+    palette["border"] = _mix(base["surface"], base["text"], 0.12)
+    palette["border_strong"] = _mix(base["surface"], base["text"], 0.18)
+    palette["accent_hover"] = _mix(base["accent"], "#ffffff", 0.22)
+    palette["chip_hover"] = _mix(base["chip"], base["text"], 0.08)
+    return palette
+
+
 def system_palette() -> dict[str, str]:
     """Palette courante du système, en ``#rrggbb``.
 
@@ -83,22 +114,30 @@ def system_palette() -> dict[str, str]:
     Repli silencieux sur Breeze Light si kdeglobals est absent ou illisible.
     """
     base = dict(FALLBACK)
-    if KDEGLOBALS.is_file():
+    _lire_roles(KDEGLOBALS, base)
+    return _completer_derivees(base)
+
+
+def panel_palette() -> dict[str, str]:
+    """Palette du panneau Plasma (gère Breeze Twilight, Dark, Light et custom).
+
+    Part de ``system_palette()`` (et conserve notamment ``accent`` de
+    ``kdeglobals``) puis applique le fichier ``colors`` du thème Plasma défini
+    dans ``plasmarc`` ([Theme] name=...), s'il est différent de ``default``.
+    """
+    base = {k: v for k, v in system_palette().items() if k in FALLBACK}
+    if PLASMARC.is_file():
         parser = configparser.ConfigParser(interpolation=None, strict=False)
         try:
-            parser.read(KDEGLOBALS, encoding="utf-8")
+            parser.read(PLASMARC, encoding="utf-8")
         except (OSError, configparser.Error):
             parser = None
         if parser is not None:
-            for role, (section, key) in _ROLES.items():
-                if parser.has_section(section):
-                    value = _to_hex(parser.get(section, key, fallback=""))
-                    if value:
-                        base[role] = value
-    palette = dict(base)
-    # Couleurs dérivées : une règle unique, valable clair comme sombre.
-    palette["border"] = _mix(base["surface"], base["text"], 0.12)
-    palette["border_strong"] = _mix(base["surface"], base["text"], 0.18)
-    palette["accent_hover"] = _mix(base["accent"], "#ffffff", 0.22)
-    palette["chip_hover"] = _mix(base["chip"], base["text"], 0.08)
-    return palette
+            theme_name = (parser.get("Theme", "name", fallback="") or "").strip()
+            if theme_name and theme_name != "default":
+                for dossier in PLASMA_THEME_DIRS:
+                    colors_path = dossier / theme_name / "colors"
+                    if colors_path.is_file():
+                        _lire_roles(colors_path, base)
+                        break
+    return _completer_derivees(base)

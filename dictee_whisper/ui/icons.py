@@ -192,34 +192,40 @@ def _svg_pour_rendu(state: str, size: int, palette: dict[str, str]) -> bytes:
 
 
 def render_status_icon(state: str, palette: dict[str, str] | None = None) -> QIcon:
-    """Rasterise l'icône SVG en 16×16 et 22×22 (1× et 2× HiDPI) selon ``palette``."""
+    """Rasterise l'icône SVG en 16, 22, 32 et 44 px (dpr 1.0 pour SNI IconPixmap)."""
     pal = palette or theme.system_palette()
     icone = QIcon()
-    for size in SIZES:
-        renderer = QSvgRenderer(QByteArray(_svg_pour_rendu(state, size, pal)))
-        for dpr in (1.0, 2.0):
-            px_size = int(size * dpr)
+    for base_size in SIZES:
+        renderer = QSvgRenderer(QByteArray(_svg_pour_rendu(state, base_size, pal)))
+        for scale in (1, 2):
+            px_size = base_size * scale
             pix = QPixmap(px_size, px_size)
             pix.fill(Qt.GlobalColor.transparent)
             painter = QPainter(pix)
             renderer.render(painter)
             painter.end()
-            pix.setDevicePixelRatio(dpr)
             icone.addPixmap(pix)
     return icone
 
 
 def tray_icon(state: str) -> QIcon:
-    """Retourne l'icône du systray (thème freedesktop prioritaire, sinon rendu SVG)."""
-    nom = icon_name(state)
-    if QIcon.hasThemeIcon(nom):
-        return QIcon.fromTheme(nom)
-    return render_status_icon(state)
+    """Retourne l'icône du systray rendue avec la palette du panneau Plasma."""
+    return render_status_icon(state, palette=theme.panel_palette())
+
+
+def monochrome_icon(name: str, fallback: str = "") -> QIcon:
+    """Retourne une icône monochrome du thème système avec repli optionnel."""
+    icone = QIcon.fromTheme(name)
+    if not icone.isNull():
+        return icone
+    if fallback:
+        return QIcon.fromTheme(fallback)
+    return QIcon()
 
 
 def window_icon() -> QIcon:
-    """Icône colorée pour les fenêtres (jamais le style monochrome du systray)."""
-    icone = QIcon.fromTheme("audio-input-microphone")
+    """Icône monochrome pour les fenêtres de l'application."""
+    icone = monochrome_icon("audio-input-microphone-symbolic", "audio-input-microphone")
     if not icone.isNull():
         return icone
     return render_status_icon("idle")

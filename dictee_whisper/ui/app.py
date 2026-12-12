@@ -268,7 +268,10 @@ class TrayApp(QObject):
         self._state = "idle"
 
         self.menu = QMenu()
-        self.act_toggle = self.menu.addAction(QIcon.fromTheme("audio-input-microphone"), "Dicter")
+        self.act_toggle = self.menu.addAction(
+            icons.monochrome_icon("audio-input-microphone-symbolic", "audio-input-microphone"),
+            "Dicter",
+        )
         self.act_toggle.triggered.connect(self.client.toggle)
         self.menu.addSeparator()
         self.act_history = self.menu.addAction(QIcon.fromTheme("view-history"), "Historique…")
@@ -285,10 +288,12 @@ class TrayApp(QObject):
         self.tray.setVisible(True)
         self.tray.activated.connect(self._on_activated)
 
-        # Surveiller kdeglobals : si le thème Plasma change à chaud, recharger
-        # l'icône du systray (en particulier pour le repli raster hors thème).
+        # Surveiller kdeglobals et plasmarc : si le thème Plasma change à chaud,
+        # recharger l'icône du systray avec la nouvelle palette du panneau.
         self._theme_watcher = QFileSystemWatcher(self)
-        self._theme_watcher.addPath(str(theme.KDEGLOBALS))
+        for chemin in (theme.KDEGLOBALS, theme.PLASMARC):
+            if chemin.is_file():
+                self._theme_watcher.addPath(str(chemin))
         self._theme_watcher.fileChanged.connect(self._on_theme_changed)
 
         self.client.stateChanged.connect(self._on_state)
@@ -329,7 +334,7 @@ class TrayApp(QObject):
             self.act_toggle.setIcon(QIcon.fromTheme("media-playback-stop"))
         else:
             self.act_toggle.setText("Dicter")
-            self.act_toggle.setIcon(QIcon.fromTheme("audio-input-microphone"))
+            self.act_toggle.setIcon(icons.monochrome_icon("audio-input-microphone-symbolic", "audio-input-microphone"))
         self.overlay.set_state(state)
 
     def _icone(self, state: str) -> QIcon:

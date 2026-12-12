@@ -762,3 +762,47 @@ def test_daemon_toggle_repli_fin_repetition_sans_evdev(
 
     daemon._on_repeat_released()  # noqa: SLF001
     assert daemon.state is main_module.State.IDLE
+
+
+def test_cancel_key_chevauchant_ptt_key_desactivee() -> None:
+    for cancel_spec in ("KEY_LEFTCTRL", "KEY_LEFTCTRL+KEY_LEFTALT"):
+        listener = PTTListener("KEY_LEFTCTRL+KEY_LEFTALT", mode="toggle", cancel_key=cancel_spec)
+        assert listener.cancel_key_name == ""
+        recu = ecoute(listener)
+        feed(listener, [1], code=ecodes.KEY_LEFTCTRL)
+        feed(listener, [1], code=ecodes.KEY_LEFTALT)
+        assert len(recu["pressed"]) == 1
+        assert recu["cancelled"] == []
+
+
+def test_daemon_cancel_bloque_toggle_immediat_et_apply_refuse_conflit(
+    daemon_simule: tuple[types.ModuleType, list[FauxPTT]], monkeypatch: pytest.MonkeyPatch
+) -> None:
+    main_module, _ = daemon_simule
+    monkeypatch.setattr(main_module, "Config", lambda: FauxConfig("hold", ptt_key="KEY_LEFTCTRL+KEY_LEFTALT"))
+    daemon = main_module.Daemon()
+    monkeypatch.setattr(daemon, "_is_session_locked", lambda: False)
+    monkeypatch.setattr(main_module.HoldWatcher, "capture_held_keys", classmethod(lambda cls: None))
+
+    horloge = [200.0]
+    monkeypatch.setattr(main_module.time, "monotonic", lambda: horloge[0])
+
+    daemon.start()
+    assert daemon.state is main_module.State.RECORDING
+    daemon.cancel()
+    assert daemon.state is main_module.State.IDLE
+
+    # Un toggle dans la fenêtre anti-rebond juste après cancel() est ignoré.
+    horloge[0] += 0.05
+    daemon.toggle()
+    assert daemon.state is main_module.State.IDLE
+
+    # Au-delà de TOGGLE_DEBOUNCE_S, toggle() redémarre normalement.
+    horloge[0] += main_module.Daemon.TOGGLE_DEBOUNCE_S + 0.05
+    daemon.toggle()
+    assert daemon.state is main_module.State.RECORDING
+
+    # applyConfig refuse un cancel_key chevauchant ptt_key.
+    import json
+
+    assert not daemon.applyConfig(json.dumps({"ptt_key": "KEY_LEFTCTRL+KEY_LEFTALT", "cancel_key": "KEY_LEFTCTRL"}))

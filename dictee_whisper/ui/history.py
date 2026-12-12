@@ -49,6 +49,7 @@ from PySide6.QtWidgets import (
 )
 
 from dictee_whisper.config import RECORDINGS_DIR
+from dictee_whisper.ui import icons
 
 log = logging.getLogger("dictee.ui.history")
 
@@ -678,7 +679,7 @@ class _EntryCard(QFrame):
 
     def flasher_copie(self) -> None:
         """Retour visuel après copie (maquette : icône « coché » pendant ~1,2 s)."""
-        self._bouton_copier.setIcon(QIcon.fromTheme("emblem-default"))
+        self._bouton_copier.setIcon(icons.monochrome_icon("dialog-ok-apply", "emblem-default"))
         self._copy_timer.start()
 
     def _basculer_texte(self) -> None:
@@ -776,7 +777,7 @@ class HistoryWindow(QWidget):
         header.addWidget(self._tri)
 
         bouton_nouveau = QPushButton("Nouvelle dictée")
-        bouton_nouveau.setIcon(QIcon.fromTheme("audio-input-microphone"))
+        bouton_nouveau.setIcon(icons.monochrome_icon("audio-input-microphone-symbolic", "audio-input-microphone"))
         bouton_nouveau.setToolTip("Démarrer (ou arrêter) une dictée — équivalent du raccourci global")
         bouton_nouveau.clicked.connect(lambda: self._client.call("toggle"))  # type: ignore[union-attr]
         header.addWidget(bouton_nouveau)

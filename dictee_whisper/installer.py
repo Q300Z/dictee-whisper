@@ -77,18 +77,23 @@ def _verifier_prerequis() -> None:
         pass
 
 
-def _extraire_sequence_kde(texte: str) -> str:
-    """Extrait la séquence ``_launch`` de ``[services][dictee-whisper-toggle.desktop]``."""
+def _extraire_action_kde(texte: str, action: str) -> str:
+    """Extrait la séquence ``action`` de ``[services][dictee-whisper-toggle.desktop]``."""
     motif = re.compile(r"\[services\]\[" + re.escape(DESKTOP_ID) + r"\][^\n]*\n((?:[^\[\n][^\n]*\n?)+)")
     match = motif.search(texte)
     if not match:
         return ""
     for ligne in match.group(1).splitlines():
         cle, _, valeur = ligne.partition("=")
-        if cle.strip() == "_launch":
+        if cle.strip() == action:
             sequence = valeur.split(",")[0].strip()
             return "" if sequence.lower() == "none" else sequence
     return ""
+
+
+def _extraire_sequence_kde(texte: str) -> str:
+    """Extrait la séquence ``_launch`` de ``[services][dictee-whisper-toggle.desktop]``."""
+    return _extraire_action_kde(texte, "_launch")
 
 
 def read_kde_shortcut(shortcut_src: Path | None = None) -> str:
@@ -133,14 +138,46 @@ def _installer_icones() -> None:
         )
 
 
+def _nettoyer_cancel_key_conflit(config_path: Path | None = None) -> None:
+    """Efface ``cancel_key`` dans dictee.conf s'il chevauche ``ptt_key``."""
+    chemin = config_path or CONFIG_FILE
+    if not chemin.is_file():
+        return
+    from dictee_whisper.config import Config
+    from dictee_whisper.daemon.ptt import keys_overlap_cancel
+
+    cfg = Config(chemin)
+    ptt_key = cfg.get("ptt_key")
+    cancel_key = cfg.get("cancel_key")
+    if ptt_key and cancel_key and keys_overlap_cancel(ptt_key, cancel_key):
+        log.warning(
+            "Conflit dans %s : cancel_key (%s) chevauche ptt_key (%s) — cancel_key réinitialisée.",
+            chemin,
+            cancel_key,
+            ptt_key,
+        )
+        cfg.set("cancel_key", "")
+        cfg.save()
+
+
 def _enregistrer_raccourci_kde() -> None:
     """Enregistre la commande auprès de kglobalaccel (sans écraser un choix utilisateur)."""
     if not shutil.which("gdbus"):
         return
     shortcut_src = xdg_config_home() / "kglobalshortcutsrc"
-    if shortcut_src.is_file() and _raccourci_personnalise(shortcut_src.read_text(encoding="utf-8")):
-        log.info("Raccourci existant conservé (défini par l'utilisateur).")
-        return
+    if shortcut_src.is_file():
+        texte = shortcut_src.read_text(encoding="utf-8")
+        launch_seq = _extraire_action_kde(texte, "_launch")
+        cancel_seq = _extraire_action_kde(texte, "Cancel")
+        if cancel_seq and launch_seq and cancel_seq == launch_seq:
+            log.warning(
+                "Conflit Plasma : « Annuler la dictée » utilise le même raccourci (%s) que « Dictée vocale ». "
+                "Dissociez-le dans Configuration → Clavier → Raccourcis.",
+                cancel_seq,
+            )
+        if _raccourci_personnalise(texte):
+            log.info("Raccourci existant conservé (défini par l'utilisateur).")
+            return
     if shutil.which("kbuildsycoca6"):  # régénère le cache des services (.desktop frais)
         subprocess.run(["kbuildsycoca6"], capture_output=True, check=False)  # noqa: S603
     action = f"['{DESKTOP_ID}','_launch','Dictée vocale (Whisper)','Dictée vocale (Whisper)']"
@@ -236,6 +273,7 @@ Exec={dictee_cli} cancel
 """,
     )
 
+    _nettoyer_cancel_key_conflit()
     _installer_icones()
     _enregistrer_raccourci_kde()
 

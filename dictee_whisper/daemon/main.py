@@ -31,7 +31,7 @@ from dictee_whisper.config import (
 from dictee_whisper.daemon.history import HistoryStore
 from dictee_whisper.daemon.models import ModeleManager
 from dictee_whisper.daemon.paste import coller, jouer_son
-from dictee_whisper.daemon.ptt import EVDEV_DISPO, HoldWatcher, PTTListener, is_valid_key_spec
+from dictee_whisper.daemon.ptt import EVDEV_DISPO, HoldWatcher, PTTListener, is_valid_key_spec, keys_overlap_cancel
 from dictee_whisper.daemon.recorder import Recorder
 from dictee_whisper.daemon.transcriber import ANALYSIS_VERSION, migrate_history, transcribe_audio
 from dictee_whisper.installer import read_kde_shortcut
@@ -189,6 +189,13 @@ class Daemon(QObject):
             log.warning("Raccourci demandé mais evdev indisponible")
             return
         try:
+            if cancel_key and keys_overlap_cancel(key, cancel_key):
+                log.warning(
+                    "cancel_key (%s) chevauche ptt_key (%s) : touche d'annulation ignorée",
+                    cancel_key,
+                    key,
+                )
+                cancel_key = ""
             self._ptt = (
                 PTTListener(key, mode=mode, cancel_key=cancel_key) if cancel_key else PTTListener(key, mode=mode)
             )
@@ -203,7 +210,7 @@ class Daemon(QObject):
             if cancel_key and hasattr(self._ptt, "cancelled"):
                 self._ptt.cancelled.connect(self.cancel)
             self._ptt.start()
-            log.info("Raccourci clavier actif : %s (mode %s)", key, mode)
+            log.info("Raccourci clavier actif : %s (mode %s, annulation=%s)", key, mode, cancel_key or "aucune")
         except ValueError as exc:
             self._ptt = None
             log.warning("Raccourci clavier : %s", exc)
@@ -394,12 +401,14 @@ class Daemon(QObject):
             self._stop_hold_watch()
             self._ui_timer.stop()
             self.recorder.stop()
+            self._last_toggle_ts = time.monotonic()
             self._set_state(State.IDLE)
             self.notify.emit("Dictée", "Dictée annulée", "dialog-cancel")
             log.info("Enregistrement annulé")
         elif self.state is State.TRANSCRIBING:
             if self._worker is not None:
                 self._worker.cancelled = True
+            self._last_toggle_ts = time.monotonic()
             self._set_state(State.IDLE)
             self.notify.emit("Dictée", "Transcription annulée", "dialog-cancel")
             log.info("Transcription annulée")
@@ -656,6 +665,11 @@ class Daemon(QObject):
             if key in data and not is_valid_key_spec(data[key]):
                 log.warning("applyConfig : %s invalide %r", key, data[key])
                 return False
+        ptt_eff = data.get("ptt_key", self.cfg.get("ptt_key"))
+        cancel_eff = data.get("cancel_key", self.cfg.get("cancel_key"))
+        if keys_overlap_cancel(ptt_eff, cancel_eff):
+            log.warning("applyConfig : cancel_key (%r) chevauche ptt_key (%r)", cancel_eff, ptt_eff)
+            return False
         cfg = Config()
         for key, value in data.items():
             cfg.set(key, value)

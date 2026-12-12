@@ -18,7 +18,7 @@ import json
 import logging
 import shutil
 
-from PySide6.QtCore import QProcess, Qt, QTimer, Signal, Slot
+from PySide6.QtCore import QProcess, QSize, Qt, QTimer, Signal, Slot
 from PySide6.QtGui import QIcon, QShowEvent
 from PySide6.QtWidgets import (
     QButtonGroup,
@@ -42,6 +42,7 @@ from PySide6.QtWidgets import (
 )
 
 from dictee_whisper.daemon.paste import jouer_son
+from dictee_whisper.ui import icons
 
 log = logging.getLogger("dictee.ui.settings")
 
@@ -96,8 +97,9 @@ class SettingsWindow(QWidget):
         # groupe QButtonGroup chaque radio formerait son propre groupe (2 cochés = faux).
         self._groupe_modeles = QButtonGroup(self)
 
-        self.setWindowTitle("Réglages — Dictee Whisper")
-        self.resize(780, 620)
+        self.setWindowTitle("Réglages")
+        self.resize(820, 620)
+        self.setMinimumWidth(680)
 
         self._poll_downloads = QTimer(self)
         self._poll_downloads.setInterval(1000)
@@ -119,12 +121,13 @@ class SettingsWindow(QWidget):
         # Barre latérale.
         self._sidebar = QListWidget()
         self._sidebar.setFixedWidth(170)
+        self._sidebar.setIconSize(QSize(22, 22))
         self._sidebar.setHorizontalScrollBarPolicy(Qt.ScrollBarPolicy.ScrollBarAlwaysOff)
         for texte, icone in (
-            ("Général", "preferences-system"),
-            ("Modèles", "applications-system"),
+            ("Général", icons.monochrome_icon("settings-configure", "preferences-system-symbolic")),
+            ("Modèles", icons.monochrome_icon("applications-system-symbolic", "preferences-other")),
         ):
-            item = QListWidgetItem(QIcon.fromTheme(icone), texte)
+            item = QListWidgetItem(icone, texte)
             item.setFlags(item.flags() & ~Qt.ItemFlag.ItemIsEditable)
             self._sidebar.addItem(item)
         # (connexion à _stack faite plus bas : _stack n'existe pas encore)
@@ -169,13 +172,17 @@ class SettingsWindow(QWidget):
 
         form = QFormLayout()
         form.setLabelAlignment(Qt.AlignmentFlag.AlignRight)
+        form.setFieldGrowthPolicy(QFormLayout.FieldGrowthPolicy.ExpandingFieldsGrow)
         form.setHorizontalSpacing(12)
         form.setVerticalSpacing(10)
 
         # Périphérique d'entrée (+ bouton refresh).
         ligne_micro = QHBoxLayout()
+        ligne_micro.setContentsMargins(0, 0, 0, 0)
         ligne_micro.setSpacing(6)
         self._micro = QComboBox()
+        self._micro.setSizeAdjustPolicy(QComboBox.SizeAdjustPolicy.AdjustToMinimumContentsLengthWithIcon)
+        self._micro.setMinimumContentsLength(20)
         self._micro.addItem("Détection automatique (défaut)", "")
         ligne_micro.addWidget(self._micro, 1)
         bouton_refresh = QToolButton()
@@ -205,14 +212,15 @@ class SettingsWindow(QWidget):
 
         # Son d'alerte + test.
         ligne_son = QHBoxLayout()
-        ligne_son.setSpacing(6)
-        self._chk_alerte = QCheckBox("Son d'alerte au démarrage/fin de dictée")
-        ligne_son.addWidget(self._chk_alerte, 1)
-        bouton_test = QToolButton()
-        bouton_test.setText("Tester")
+        ligne_son.setContentsMargins(0, 0, 0, 0)
+        ligne_son.setSpacing(8)
+        self._chk_alerte = QCheckBox("Son d'alerte (début / fin)")
+        ligne_son.addWidget(self._chk_alerte)
+        bouton_test = QPushButton(icons.monochrome_icon("audio-volume-high-symbolic", "media-playback-start"), "Tester")
         bouton_test.setToolTip("Jouer le son de fin de dictée")
         bouton_test.clicked.connect(lambda: jouer_son("device-removed"))
         ligne_son.addWidget(bouton_test)
+        ligne_son.addStretch(1)
         widget_son = QWidget()
         widget_son.setLayout(ligne_son)
         form.addRow("Notifications && sons :", widget_son)
@@ -223,9 +231,9 @@ class SettingsWindow(QWidget):
         form.addRow("Afficher une notification :", self._notification)
 
         # Presse-papiers / collage automatique.
-        self._chk_presse_papiers = QCheckBox("Copier la transcription dans le presse-papiers")
+        self._chk_presse_papiers = QCheckBox("Copier dans le presse-papiers")
         form.addRow("", self._chk_presse_papiers)
-        self._chk_collage = QCheckBox("Coller automatiquement la transcription dans la fenêtre active")
+        self._chk_collage = QCheckBox("Coller automatiquement dans la fenêtre active")
         form.addRow("", self._chk_collage)
 
         self._btn_raccourcis_plasma = QPushButton(QIcon.fromTheme("configure-shortcuts"), "Configurer dans Plasma…")
