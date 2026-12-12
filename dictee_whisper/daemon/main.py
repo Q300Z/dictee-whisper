@@ -143,10 +143,15 @@ class Daemon(QObject):
             return
         mode = self.cfg.get("shortcut_mode", "hold").strip().lower()
         try:
+            self._ptt = PTTListener(key, mode=mode)
+            # Signaux émis depuis le thread « ptt-listener » : la connexion est
+            # « automatique » → différée vers le thread du démon (QTimer, état,
+            # workers ne sont jamais touchés hors thread principal).
             if mode == "toggle":
-                self._ptt = PTTListener(key, mode="toggle", on_press=self.toggle)
+                self._ptt.pressed.connect(self.toggle)
             else:
-                self._ptt = PTTListener(key, mode="hold", on_start=self.start, on_stop=self.stop)
+                self._ptt.started.connect(self.start)
+                self._ptt.stopped.connect(self.stop)
             self._ptt.start()
             log.info("Raccourci clavier actif : %s (mode %s)", key, mode)
         except ValueError as exc:

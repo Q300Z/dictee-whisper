@@ -10,6 +10,7 @@ from __future__ import annotations
 
 import logging
 import os
+import re
 import shutil
 import subprocess
 import sys
@@ -21,6 +22,13 @@ SERVICE_DIR = Path.home() / ".config" / "systemd" / "user"
 APPS_DIR = Path.home() / ".local" / "share" / "applications"
 DBUS_SERVICES_DIR = Path.home() / ".local" / "share" / "dbus-1" / "services"
 DESKTOP_ID = "dictee-whisper-toggle.desktop"
+
+# Alt+Shift+Espace, encodage Qt/kwin (Shift=0x02000000, Alt=0x08000000,
+# Space=0x20). Vérifié libre sur une session Plasma 6 standard
+# (isGlobalShortcutAvailable). L'ancien code 0x01000023 (« Ctrl+Alt » affiché)
+# n'était pas déclenchable physiquement.
+CODE_RACCOURCI = 167772192  # 0x0A000020
+RACCOURCI_DEFAUT = "Alt+Shift+Espace"
 
 
 def _binaire(nom: str) -> str:
@@ -48,9 +56,13 @@ def _verifier_prerequis() -> None:
             "/dev/uinput non accessible en écriture : le collage automatique peut échouer. "
             "Corrigez avec : sudo usermod -aG uinput $USER (puis reconnectez la session)."
         )
-    if not os.access("/dev/input", os.R_OK | os.X_OK):
+    # Le répertoire /dev/input est toujours traversable (0755) : c'est le
+    # nœud /dev/input/event* qui demande l'ACL « input ». On teste donc un
+    # nœud réel, pas le répertoire.
+    noeuds = sorted(Path("/dev/input").glob("event*"))
+    if not any(os.access(noeud, os.R_OK) for noeud in noeuds):
         log.warning(
-            "/dev/input non lisible : le raccourci « maintenir la touche » (evdev) sera inactif. "
+            "/dev/input inaccessible en lecture : le raccourci « maintenir la touche » (evdev) sera inactif. "
             "Corrigez avec : sudo usermod -aG input $USER (puis reconnectez la session)."
         )
     try:
@@ -62,25 +74,48 @@ def _verifier_prerequis() -> None:
         pass
 
 
+def _raccourci_personnalise(texte: str) -> bool:
+    """True si kglobalshortcutsrc définit un raccourci utilisateur pour notre
+    composant, différent des valeurs posées par l'installeur.
+
+    Format KConfig6 : section ``[services][dictee-whisper-toggle.desktop]``
+    avec la clé ``_launch=<séquence>,…`` (séquence stockée en forme lisible,
+    ex. « Alt+Shift+Espace »). Les valeurs déjà écrites par l'installeur (le
+    défaut, ou « Ctrl+Alt » produit par le buggy 0x01000023 de v0.9.0) sont
+    réenregistrées — ainsi un choix utilisateur est préservé, alors qu'une
+    entrée cassée ou par défaut est corrigée à la prochaine exécution.
+    """
+    motif = re.compile(r"\[services\]\[" + re.escape(DESKTOP_ID) + r"\][^\n]*\n((?:[^\[\n][^\n]*\n?)+)")
+    match = motif.search(texte)
+    if not match:
+        return False
+    for ligne in match.group(1).splitlines():
+        cle, _, valeur = ligne.partition("=")
+        if cle.strip() == "_launch":
+            sequence = valeur.split(",")[0].strip()
+            return sequence not in ("", RACCOURCI_DEFAUT, "Ctrl+Alt")
+    return False
+
+
 def _enregistrer_raccourci_kde() -> None:
     """Enregistre la commande auprès de kglobalaccel (sans écraser un choix utilisateur)."""
     if not shutil.which("gdbus"):
         return
     shortcut_src = Path.home() / ".config" / "kglobalshortcutsrc"
-    if shortcut_src.is_file() and f"[services]{DESKTOP_ID}" in shortcut_src.read_text(encoding="utf-8"):
+    if shortcut_src.is_file() and _raccourci_personnalise(shortcut_src.read_text(encoding="utf-8")):
         log.info("Raccourci existant conservé (défini par l'utilisateur).")
         return
-    subprocess.run(["kbuildsycoca6"], capture_output=True, check=False)  # noqa: S603
+    if shutil.which("kbuildsycoca6"):  # régénère le cache des services (.desktop frais)
+        subprocess.run(["kbuildsycoca6"], capture_output=True, check=False)  # noqa: S603
     action = f"['{DESKTOP_ID}','_launch','Dictée vocale (Whisper)','Dictée vocale (Whisper)']"
     gdbus = ["gdbus", "call", "--session", "--dest", "org.kde.kglobalaccel", "--object-path", "/kglobalaccel"]
-    code_qt = 0x01000023  # Alt seul (défaut, modifiable dans Configuration → Raccourcis)
     for methode, args in (
         ("org.kde.KGlobalAccel.doRegister", [action]),
-        ("org.kde.KGlobalAccel.setShortcut", [action, f"[{code_qt}]", "4"]),
-        ("org.kde.KGlobalAccel.setForeignShortcut", [action, f"[{code_qt}]"]),
+        ("org.kde.KGlobalAccel.setShortcut", [action, f"[{CODE_RACCOURCI}]", "4"]),
+        ("org.kde.KGlobalAccel.setForeignShortcut", [action, f"[{CODE_RACCOURCI}]"]),
     ):
         subprocess.run([*gdbus, "--method", methode, *args], capture_output=True, check=False)  # noqa: S603
-    log.info("Raccourci par défaut : Alt (modifiable dans Configuration → Raccourcis).")
+    log.info("Raccourci par défaut : %s (modifiable dans Configuration → Raccourcis).", RACCOURCI_DEFAUT)
 
 
 def setup() -> int:
