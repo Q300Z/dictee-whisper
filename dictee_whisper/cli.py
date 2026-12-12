@@ -70,7 +70,29 @@ def main() -> int:
 
         logging.basicConfig(level=logging.INFO, format="%(levelname)s %(message)s")
         return setup()
-    print("Usage : dictee [toggle|start|stop|cancel|status|setup]", file=sys.stderr)
+    if cmd == "migrate":
+        from dictee_whisper.config import Config
+        from dictee_whisper.daemon.history import HistoryStore
+        from dictee_whisper.daemon.transcriber import migrate_history
+
+        logging.basicConfig(level=logging.INFO, format="%(levelname)s %(message)s")
+        force = "--force" in sys.argv[2:]
+        store = HistoryStore()
+        try:
+            bilan = migrate_history(
+                store,
+                Config(),
+                force=force,
+                on_progress=lambda done, total, eid, st: print(f"[{done}/{total}] Entrée #{eid} → {st}"),
+            )
+        finally:
+            store.close()
+        print(
+            f"Migration terminée : {bilan['migrated']} migrée(s), "
+            f"{bilan['skipped']} ignorée(s), {bilan['failed']} en échec."
+        )
+        return 0 if bilan["failed"] == 0 else 1
+    print("Usage : dictee [toggle|start|stop|cancel|status|setup|migrate]", file=sys.stderr)
     return 2
 
 

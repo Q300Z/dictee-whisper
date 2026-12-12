@@ -139,6 +139,40 @@ def detect_speech_intervals_wav(audio_path: str | Path, duration_s: float = 0.0)
     return [{"start": round(s, 2), "end": round(min(e, max_dur), 2), "text": ""} for s, e in fusionnes]
 
 
+def extract_waveform_peaks(audio_path: str | Path, num_bars: int = 96) -> list[float]:
+    """Extrait ``num_bars`` amplitudes RMS normalisées [0, 1] depuis un fichier WAV PCM 16 bits."""
+    if num_bars <= 0:
+        return []
+    chemin = Path(audio_path)
+    if not chemin.is_file():
+        return []
+    try:
+        with wave.open(str(chemin), "rb") as wav:
+            channels = wav.getnchannels()
+            width = wav.getsampwidth()
+            nframes = wav.getnframes()
+            if channels <= 0 or width != 2 or nframes <= 0:
+                return []
+            brut = wav.readframes(nframes)
+    except (OSError, wave.Error):
+        return []
+
+    samples = np.frombuffer(brut, dtype=np.int16).astype(np.float32) / 32768.0
+    if channels > 1:
+        usable = (samples.size // channels) * channels
+        samples = samples[:usable].reshape(-1, channels).mean(axis=1)
+    if samples.size == 0:
+        return []
+
+    chunks = np.array_split(samples, num_bars)
+    rms = np.array([float(np.sqrt(np.mean(c**2))) if c.size else 0.0 for c in chunks], dtype=np.float32)
+    peak = float(np.max(rms))
+    if peak <= 1e-6:
+        return [0.0] * num_bars
+    norm = np.clip(rms / peak, 0.0, 1.0) ** 0.6
+    return [round(float(v), 3) for v in norm]
+
+
 def build_segment_spans(texte: str, segments: list[dict[str, object]]) -> list[tuple[float, float, int, int]]:
     """Associe chaque segment horodaté à sa plage de caractères dans le texte normalisé."""
     norm = " ".join(texte.split())
@@ -227,12 +261,13 @@ class _AudioSeekBar(QWidget):
 
     def __init__(self, parent: QWidget | None = None) -> None:
         super().__init__(parent)
-        self.setFixedHeight(24)
+        self.setFixedHeight(36)
         self.setMouseTracking(True)
         self.setCursor(Qt.CursorShape.PointingHandCursor)
         self._duration_ms = 0
         self._position_ms = 0
         self._segments: list[tuple[float, float, str]] = []
+        self._peaks: list[float] = []
         self._hovered_idx = -1
         self._hover_ratio = -1.0
         self._dragging = False
@@ -253,6 +288,18 @@ class _AudioSeekBar(QWidget):
             parsed.append((start, end, str(seg.get("text", "")).strip()))
         self._segments = parsed
         self.update()
+
+    def set_peaks(self, peaks: list[float]) -> None:
+        self._peaks = [max(0.0, min(1.0, float(v))) for v in peaks]
+        self.update()
+
+    def _bar_amplitude(self, bar_idx: int, total_bars: int, t_s: float) -> float:
+        if self._peaks:
+            idx = min(len(self._peaks) - 1, int(bar_idx * len(self._peaks) / max(1, total_bars)))
+            return self._peaks[idx]
+        if self._segments and t_s >= 0:
+            return 0.65 if self._find_segment(t_s) >= 0 else 0.15
+        return 0.35
 
     def _ratio_to_ms(self, x: float) -> int:
         if self._duration_ms <= 0 or self.width() <= 0:
@@ -332,45 +379,62 @@ class _AudioSeekBar(QWidget):
         p.setRenderHint(QPainter.RenderHint.Antialiasing)
         w = float(self.width())
         h = float(self.height())
-        rail_h = 8.0
-        rail_y = (h - rail_h) / 2.0
+        if w <= 0 or h <= 0:
+            p.end()
+            return
 
         pal = self.palette()
-        bg = QColor(pal.color(QPalette.ColorRole.Mid))
-        bg.setAlpha(75)
-        p.setPen(Qt.PenStyle.NoPen)
-        p.setBrush(bg)
-        p.drawRoundedRect(QRectF(0.0, rail_y, w, rail_h), 4.0, 4.0)
-
         accent = QColor(pal.color(QPalette.ColorRole.Highlight))
+        idle = QColor(pal.color(QPalette.ColorRole.Mid))
+        p.setPen(Qt.PenStyle.NoPen)
+
+        step = 5.0
+        bar_w = 3.0
+        total_bars = max(1, int(w // step))
+        offset_x = (w - (total_bars * step - (step - bar_w))) / 2.0
         dur_s = self._duration_ms / 1000.0
-        if dur_s > 0 and self._segments:
-            for idx, (s, e, _txt) in enumerate(self._segments):
-                x0 = max(0.0, min(w, (s / dur_s) * w))
-                x1 = max(x0 + 2.0, min(w, (e / dur_s) * w))
+        prog = max(0.0, min(1.0, self._position_ms / self._duration_ms)) if self._duration_ms > 0 else 0.0
+
+        for i in range(total_bars):
+            ratio = (i + 0.5) / total_bars
+            t_s = ratio * dur_s if dur_s > 0 else -1.0
+            amp = self._bar_amplitude(i, total_bars, t_s)
+            bar_h = max(4.0, amp * (h - 8.0))
+            bx = offset_x + i * step
+            by = (h - bar_h) / 2.0
+
+            is_played = self._duration_ms > 0 and ratio <= prog
+            seg_idx = self._find_segment(t_s) if (dur_s > 0 and self._segments) else -1
+            in_speech = seg_idx >= 0
+            is_hovered_seg = seg_idx >= 0 and seg_idx == self._hovered_idx
+
+            if is_hovered_seg:
                 col = QColor(accent)
-                col.setAlpha(210 if idx == self._hovered_idx else 115)
-                p.setBrush(col)
-                p.drawRoundedRect(QRectF(x0, rail_y - 1.0, x1 - x0, rail_h + 2.0), 3.0, 3.0)
+                col.setAlpha(235)
+            elif is_played:
+                col = QColor(accent)
+                col.setAlpha(230 if (in_speech or not self._segments) else 110)
+            elif in_speech:
+                col = QColor(accent)
+                col.setAlpha(115)
+            else:
+                col = QColor(idle)
+                col.setAlpha(75)
+
+            p.setBrush(col)
+            p.drawRoundedRect(QRectF(bx, by, bar_w, bar_h), 1.5, 1.5)
 
         if self._duration_ms > 0:
-            prog = max(0.0, min(1.0, self._position_ms / self._duration_ms))
-            px = prog * w
-            if px > 0.5:
-                prog_col = QColor(accent)
-                prog_col.setAlpha(220)
-                p.setBrush(prog_col)
-                p.drawRoundedRect(QRectF(0.0, rail_y, px, rail_h), 4.0, 4.0)
+            px = max(1.0, min(w - 1.0, prog * w))
             p.setBrush(accent)
-            kx = max(5.0, min(w - 5.0, px))
-            p.drawEllipse(QRectF(kx - 5.0, h / 2.0 - 5.0, 10.0, 10.0))
+            p.drawRoundedRect(QRectF(px - 1.0, 2.0, 2.0, h - 4.0), 1.0, 1.0)
 
         if 0.0 <= self._hover_ratio <= 1.0:
             hx = self._hover_ratio * w
             repere = QColor(pal.color(QPalette.ColorRole.Text))
             repere.setAlpha(150)
             p.setBrush(repere)
-            p.drawRect(QRectF(hx - 0.5, rail_y - 3.0, 1.0, rail_h + 6.0))
+            p.drawRect(QRectF(hx - 0.5, 2.0, 1.0, h - 4.0))
         p.end()
 
 
@@ -404,6 +468,7 @@ class _EntryCard(QFrame):
         self._audio_path = str(audio)
         self._segments: list[dict[str, object]] = list(raw_segments)
         self._speech_checked = bool(self._segments)
+        self._peaks_loaded = False
         self._spans = build_segment_spans(self._raw_text, self._segments)
         self._hovered_idx = -1
         self._hover_t_s = -1.0
@@ -549,6 +614,9 @@ class _EntryCard(QFrame):
             self._segments = detect_speech_intervals_wav(self._audio_path, self._duree_s)
             self._spans = build_segment_spans(self._raw_text, self._segments)
             self._seek_bar.set_segments(self._segments)
+        if active and not self._peaks_loaded and self._audio_path:
+            self._peaks_loaded = True
+            self._seek_bar.set_peaks(extract_waveform_peaks(self._audio_path))
         self._player_bar.setVisible(active)
         if not active:
             self._on_hover_time(-1.0)
@@ -680,6 +748,10 @@ class HistoryWindow(QWidget):
         # Rafraîchir quand une dictée vient de se terminer (nouvelle entrée).
         client.stateChanged.connect(self._on_state)  # type: ignore[union-attr]
         client.connected.connect(self.refresh)  # type: ignore[union-attr]
+
+        self._migration_timer = QTimer(self)
+        self._migration_timer.setInterval(1000)
+        self._migration_timer.timeout.connect(self._poll_migration)
         self.refresh()
 
     # -- Construction --------------------------------------------------------- #
@@ -718,6 +790,20 @@ class HistoryWindow(QWidget):
             bouton_reglages.clicked.connect(self._open_settings)
             header.addWidget(bouton_reglages)
         root.addLayout(header)
+
+        self._banner_migration = QFrame()
+        self._banner_migration.setFrameShape(QFrame.Shape.StyledPanel)
+        bm = QHBoxLayout(self._banner_migration)
+        bm.setContentsMargins(10, 6, 10, 6)
+        bm.setSpacing(8)
+        self._lbl_migration = QLabel()
+        self._lbl_migration.setWordWrap(True)
+        self._btn_migrer = QPushButton("Migrer les anciens")
+        self._btn_migrer.clicked.connect(self._demarrer_migration)
+        bm.addWidget(self._lbl_migration, 1)
+        bm.addWidget(self._btn_migrer)
+        self._banner_migration.setVisible(False)
+        root.addWidget(self._banner_migration)
 
         self._scroll = QScrollArea()
         self._scroll.setWidgetResizable(True)
@@ -766,7 +852,53 @@ class HistoryWindow(QWidget):
         # Arrêter la lecture si l'entrée en cours a disparu de la page.
         if self._playing_id is not None and self._playing_id not in {e[0] for e in entries}:
             self._stop_play()
+        self._maj_bandeau_migration(int(data.get("pending_migration", 0)))
         self._render(entries, int(data.get("total_count", len(entries))), int(data.get("total_size", 0)))
+
+    def _maj_bandeau_migration(self, pending: int, *, running: bool = False, done: int = 0, total: int = 0) -> None:
+        if running:
+            self._lbl_migration.setText(f"Migration des anciens enregistrements en cours… {done} / {total}")
+            self._btn_migrer.setEnabled(False)
+            self._banner_migration.setVisible(True)
+            return
+        if pending > 0:
+            mot = "ancien enregistrement" if pending == 1 else "anciens enregistrements"
+            self._lbl_migration.setText(
+                f"{pending} {mot} sans découpage précis : relancer l'analyse pour améliorer la lecture."
+            )
+            self._btn_migrer.setEnabled(True)
+            self._banner_migration.setVisible(True)
+            return
+        self._banner_migration.setVisible(False)
+
+    def _demarrer_migration(self) -> None:
+        self._btn_migrer.setEnabled(False)
+        self._client.fetch_bool("startMigration", (False,), self._on_migration_started)  # type: ignore[union-attr]
+
+    @Slot(bool)
+    def _on_migration_started(self, ok: bool) -> None:
+        if ok:
+            self._maj_bandeau_migration(1, running=True, done=0, total=0)
+            self._migration_timer.start()
+        else:
+            self._poll_migration()
+
+    def _poll_migration(self) -> None:
+        self._client.fetch_json("getMigrationStatus", (), self._on_migration_status)  # type: ignore[union-attr]
+
+    @Slot(object)
+    def _on_migration_status(self, data: object) -> None:
+        if not isinstance(data, dict):
+            self._migration_timer.stop()
+            return
+        running = bool(data.get("running", False))
+        done = int(data.get("done", 0))
+        total = int(data.get("total", 0))
+        pending = int(data.get("pending", 0))
+        self._maj_bandeau_migration(pending, running=running, done=done, total=total)
+        if not running:
+            self._migration_timer.stop()
+            self.refresh()
 
     # -- Rendu ---------------------------------------------------------------- #
     def _render(self, entries: list, total_count: int, total_size: int) -> None:

@@ -143,6 +143,8 @@ Voir [CONTRIBUTING.md](CONTRIBUTING.md) pour l'environnement de développement.
 
 Commandes du démon via D-Bus : `dictee toggle`, `start`, `stop`, `cancel`,
 `status` — utilisables dans des scripts ou des raccourcis personnalisés.
+Pour réanalyser d'anciens enregistrements avec la segmentation précise :
+`dictee migrate` (ou `dictee migrate --force`).
 
 ## Configuration
 

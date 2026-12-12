@@ -20,7 +20,8 @@ CREATE TABLE IF NOT EXISTS entries (
     text TEXT NOT NULL,
     model TEXT,
     size_bytes INTEGER NOT NULL DEFAULT 0,
-    segments TEXT NOT NULL DEFAULT '[]'
+    segments TEXT NOT NULL DEFAULT '[]',
+    analysis_version INTEGER NOT NULL DEFAULT 0
 );
 CREATE INDEX IF NOT EXISTS idx_entries_created ON entries(created_at);
 """
@@ -36,6 +37,7 @@ class Entry:
     model: str | None
     size_bytes: int
     segments: list[dict[str, object]] = field(default_factory=list)
+    analysis_version: int = 0
 
     @property
     def dt(self) -> datetime:
@@ -53,6 +55,8 @@ class HistoryStore:
             cols = {r[1] for r in self._conn.execute("PRAGMA table_info(entries)").fetchall()}
             if "segments" not in cols:
                 self._conn.execute("ALTER TABLE entries ADD COLUMN segments TEXT NOT NULL DEFAULT '[]'")
+            if "analysis_version" not in cols:
+                self._conn.execute("ALTER TABLE entries ADD COLUMN analysis_version INTEGER NOT NULL DEFAULT 0")
             self._conn.commit()
 
     def add(
@@ -63,13 +67,14 @@ class HistoryStore:
         duration_s: float,
         model: str | None,
         segments: list[dict[str, object]] | None = None,
+        analysis_version: int = 0,
     ) -> Entry:
         size = Path(audio_path).stat().st_size if audio_path and Path(audio_path).exists() else 0
         seg_json = json.dumps(segments or [], ensure_ascii=False)
         with self._lock:
             cur = self._conn.execute(
-                "INSERT INTO entries(created_at, audio_path, duration_s, text, model, size_bytes, segments) "
-                "VALUES(?,?,?,?,?,?,?)",
+                "INSERT INTO entries(created_at, audio_path, duration_s, text, model, size_bytes, segments, "
+                "analysis_version) VALUES(?,?,?,?,?,?,?,?)",
                 (
                     datetime.now().isoformat(timespec="seconds"),
                     audio_path,
@@ -78,6 +83,7 @@ class HistoryStore:
                     model,
                     size,
                     seg_json,
+                    analysis_version,
                 ),
             )
             self._conn.commit()
@@ -132,6 +138,49 @@ class HistoryStore:
             row = self._conn.execute("SELECT COALESCE(SUM(size_bytes),0) AS s FROM entries").fetchone()
         return int(row["s"])
 
+    def list_pending_migration(self, target_version: int) -> list[Entry]:
+        with self._lock:
+            rows = self._conn.execute(
+                "SELECT * FROM entries WHERE analysis_version < ? AND audio_path IS NOT NULL AND audio_path != '' "
+                "ORDER BY created_at ASC",
+                (target_version,),
+            ).fetchall()
+        return [_row_to_entry(r) for r in rows]
+
+    def count_pending_migration(self, target_version: int) -> int:
+        with self._lock:
+            rows = self._conn.execute(
+                "SELECT audio_path FROM entries WHERE analysis_version < ? "
+                "AND audio_path IS NOT NULL AND audio_path != ''",
+                (target_version,),
+            ).fetchall()
+        return sum(1 for r in rows if Path(r["audio_path"]).is_file())
+
+    def update_analysis(
+        self,
+        entry_id: int,
+        *,
+        segments: list[dict[str, object]],
+        analysis_version: int,
+        text: str | None = None,
+        model: str | None = None,
+    ) -> bool:
+        seg_json = json.dumps(segments, ensure_ascii=False)
+        clauses = ["segments=?", "analysis_version=?"]
+        params: list[object] = [seg_json, analysis_version]
+        if text is not None:
+            clauses.append("text=?")
+            params.append(text)
+        if model is not None:
+            clauses.append("model=?")
+            params.append(model)
+        params.append(entry_id)
+        sql = f"UPDATE entries SET {', '.join(clauses)} WHERE id=?"
+        with self._lock:
+            cur = self._conn.execute(sql, params)
+            self._conn.commit()
+        return cur.rowcount > 0
+
     def close(self) -> None:
         with self._lock:
             self._conn.close()
@@ -144,6 +193,7 @@ def _row_to_entry(row: sqlite3.Row) -> Entry:
         segments = parsed if isinstance(parsed, list) else []
     except (TypeError, ValueError):
         segments = []
+    raw_ver = row["analysis_version"] if "analysis_version" in row.keys() else 0  # noqa: SIM118
     return Entry(
         id=row["id"],
         created_at=row["created_at"],
@@ -153,4 +203,5 @@ def _row_to_entry(row: sqlite3.Row) -> Entry:
         model=row["model"],
         size_bytes=row["size_bytes"],
         segments=segments,
+        analysis_version=int(raw_ver or 0),
     )

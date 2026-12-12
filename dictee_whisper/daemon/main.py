@@ -11,6 +11,7 @@ import json
 import logging
 import os
 import sys
+import threading
 import time
 from enum import StrEnum
 from pathlib import Path
@@ -32,6 +33,7 @@ from dictee_whisper.daemon.models import ModeleManager
 from dictee_whisper.daemon.paste import coller, jouer_son
 from dictee_whisper.daemon.ptt import EVDEV_DISPO, HoldWatcher, PTTListener, is_valid_key_spec
 from dictee_whisper.daemon.recorder import Recorder
+from dictee_whisper.daemon.transcriber import ANALYSIS_VERSION, migrate_history, transcribe_audio
 from dictee_whisper.installer import read_kde_shortcut
 
 log = logging.getLogger("dictee.daemon")
@@ -70,36 +72,17 @@ class TranscriptionWorker(QThread):
 
     def run(self) -> None:  # noqa: D102
         try:
-            from faster_whisper import WhisperModel
-
             cfg = Config()
             debut = time.monotonic()
-            opts = {
-                "device": "cpu",
-                "compute_type": cfg.get("compute_type"),
-                "cpu_threads": cfg.get_int("threads"),
-            }
-            try:
-                modele = WhisperModel(self.model_name, local_files_only=True, **opts)
-            except OSError:
-                modele = WhisperModel(self.model_name, **opts)
-            segments, _infos = modele.transcribe(
-                self.audio,
-                language=self.lang or None,
-                beam_size=5,
-                vad_filter=True,
-                initial_prompt=self.prompt or None,
-                condition_on_previous_text=False,
+            texte, items = transcribe_audio(
+                self.audio,  # type: ignore[arg-type]
+                model_name=self.model_name,
+                lang=self.lang,
+                prompt=self.prompt,
+                compute_type=cfg.get("compute_type"),
+                cpu_threads=cfg.get_int("threads"),
             )
-            morceaux: list[str] = []
-            items: list[dict[str, object]] = []
-            for s in segments:
-                t = s.text.strip()
-                if t:
-                    morceaux.append(t)
-                    items.append({"start": round(float(s.start), 2), "end": round(float(s.end), 2), "text": t})
             self.segments = items
-            texte = " ".join(morceaux).strip()
             self.finished_ok.emit(texte, time.monotonic() - debut)
         except Exception as exc:  # le démon ne doit jamais mourir
             log.exception("Échec de transcription")
@@ -159,6 +142,16 @@ class Daemon(QObject):
         self._repeat_release_timer.setSingleShot(True)
         self._repeat_release_timer.setInterval(self.REPEAT_RELEASE_MS)
         self._repeat_release_timer.timeout.connect(self._on_repeat_released)
+
+        self._migration_lock = threading.Lock()
+        self._migration_state: dict[str, object] = {
+            "running": False,
+            "done": 0,
+            "total": 0,
+            "migrated": 0,
+            "skipped": 0,
+            "failed": 0,
+        }
 
         # Battement de cœur : un handler Python de signal Unix ne s'exécute
         # qu'entre deux bytecodes ; or app.exec() idle reste en C++ sans
@@ -466,6 +459,7 @@ class Daemon(QObject):
             duration_s=duration,
             model=self.cfg.get("model"),
             segments=segments,
+            analysis_version=ANALYSIS_VERSION,
         )
         self.entryAdded.emit(entry.id)
         if self.cfg.get_bool("auto_paste"):
@@ -573,8 +567,53 @@ class Daemon(QObject):
                 ],
                 "total_count": len(entries),
                 "total_size": self.history.total_size(),
+                "pending_migration": self.history.count_pending_migration(ANALYSIS_VERSION),
             }
         )
+
+    @Slot(bool, result=bool)
+    def startMigration(self, force: bool = False) -> bool:  # noqa: N802
+        """Lance la réanalyse des anciens enregistrements en arrière-plan."""
+        with self._migration_lock:
+            if bool(self._migration_state["running"]):
+                return False
+            self._migration_state = {
+                "running": True,
+                "done": 0,
+                "total": 0,
+                "migrated": 0,
+                "skipped": 0,
+                "failed": 0,
+            }
+
+        def _on_progress(done: int, total: int, _entry_id: int, status: str) -> None:
+            with self._migration_lock:
+                self._migration_state["done"] = done
+                self._migration_state["total"] = total
+                if status in ("migrated", "skipped", "failed"):
+                    self._migration_state[status] = int(self._migration_state[status]) + 1  # type: ignore[arg-type]
+
+        def _run() -> None:
+            try:
+                bilan = migrate_history(self.history, self.cfg, force=force, on_progress=_on_progress)
+                with self._migration_lock:
+                    self._migration_state.update(bilan)
+            except Exception:
+                log.exception("Échec de la migration d'historique")
+            finally:
+                with self._migration_lock:
+                    self._migration_state["running"] = False
+
+        threading.Thread(target=_run, name="history-migration", daemon=True).start()
+        return True
+
+    @Slot(result=str)
+    def getMigrationStatus(self) -> str:  # noqa: N802 — marshallé en « s » (JSON)
+        """Retourne l'état courant de la migration en JSON."""
+        with self._migration_lock:
+            data = dict(self._migration_state)
+        data["pending"] = self.history.count_pending_migration(ANALYSIS_VERSION)
+        return json.dumps(data)
 
     @Slot(int, result=bool)
     def deleteEntry(self, entry_id: int) -> bool:  # noqa: N802

@@ -9,7 +9,12 @@ from PySide6.QtCore import QEvent, QPointF, Qt
 from PySide6.QtGui import QMouseEvent
 
 from dictee_whisper.daemon.history import HistoryStore
-from dictee_whisper.ui.history import _AudioSeekBar, _EntryCard, detect_speech_intervals_wav
+from dictee_whisper.ui.history import (
+    _AudioSeekBar,
+    _EntryCard,
+    detect_speech_intervals_wav,
+    extract_waveform_peaks,
+)
 
 
 def make_store(tmp_path: Path) -> HistoryStore:
@@ -94,11 +99,34 @@ def test_detect_speech_intervals_wav(tmp_path: Path) -> None:
     assert 1.9 <= float(intervalles[0]["end"]) <= 2.1  # type: ignore[arg-type]
 
 
+def test_extract_waveform_peaks(tmp_path: Path) -> None:
+    wav_path = tmp_path / "wave.wav"
+    rate = 16000
+    silence = np.zeros(rate, dtype=np.int16)
+    t = np.linspace(0, 1, rate, endpoint=False)
+    voix = (0.5 * 32767.0 * np.sin(2.0 * np.pi * 440.0 * t)).astype(np.int16)
+    samples = np.concatenate([silence, voix, silence])
+    with wave.open(str(wav_path), "wb") as wav:
+        wav.setnchannels(1)
+        wav.setsampwidth(2)
+        wav.setframerate(rate)
+        wav.writeframes(samples.tobytes())
+
+    peaks = extract_waveform_peaks(wav_path, num_bars=60)
+    assert len(peaks) == 60
+    assert all(0.0 <= p <= 1.0 for p in peaks)
+    assert max(peaks[:15]) < 0.05
+    assert min(peaks[22:38]) > 0.5
+    assert max(peaks[45:]) < 0.05
+
+
 def test_seek_bar_et_surlignage_carte() -> None:
     bar = _AudioSeekBar()
-    bar.resize(200, 24)
+    bar.resize(200, 36)
     bar.set_duration_ms(10000)
     bar.set_segments([{"start": 2.0, "end": 4.0, "text": "deuxième phrase"}])
+    bar.set_peaks([0.1, 0.3, 0.9, 0.4, 0.1])
+    bar.grab()  # exécute paintEvent en offscreen
 
     seeks: list[int] = []
     hovers: list[int] = []
