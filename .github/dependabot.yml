@@ -1,0 +1,12 @@
+# Dependabot : propose les mises à jour des actions GitHub épinglées par SHA
+# (voir .github/workflows/). Le pinning par SHA est notre protection contre le
+# détournement de tags : les bumps proposés restent à vérifier avant merge
+# (le SHA épinglé est immuable, le tag ne l'est pas).
+version: 2
+updates:
+  - package-ecosystem: "github-actions"
+    directory: "/"
+    schedule:
+      interval: "weekly"
+    commit-message:
+      prefix: "ci"
