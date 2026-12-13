@@ -368,7 +368,7 @@ class Daemon(QObject):
 
         # Nom horodaté à la seconde ; suffixe numérique si une dictée a déjà pris
         # ce nom (deux arrêts dans la même seconde sont sinon en collision).
-        base = f"dictuee-{time.strftime('%Y-%m-%d-%H%M%S')}"
+        base = f"dictee-{time.strftime('%Y-%m-%d-%H%M%S')}"
         out_path = RECORDINGS_DIR / f"{base}.wav"
         suffixe = 1
         while out_path.exists():

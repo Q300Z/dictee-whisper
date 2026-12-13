@@ -25,7 +25,9 @@ dependencies = [
     "numpy>=2.5.5",
     "PySide6>=6.8",
     "sounddevice>=0.5",
-    "evdev>=1.7",
+    # evdev : noyau Linux uniquement (PTT matériel). ptt.py garde déjà
+    # l'ImportError ; le marqueur évite un échec de build sur Windows/macOS.
+    "evdev>=1.7; sys_platform == 'linux'",
     "huggingface-hub>=0.30",
 ]
 
