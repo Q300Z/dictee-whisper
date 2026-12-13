@@ -28,14 +28,15 @@ jobs:
       - uses: astral-sh/setup-uv@v5
       - name: Installer les dépendances
         run: uv sync --all-groups
-      # PySide6 (même en mode offscreen) a besoin des bibliothèques graphiques
-      # et D-Bus du système, absentes des runners GitHub.
+      # PySide6 (même en mode offscreen) a besoin des bibliothèques graphiques,
+      # D-Bus, VA-API et PulseAudio du système, absentes des runners GitHub.
       - name: Installer les bibliothèques système (Qt offscreen)
         run: |
           sudo apt-get update
           sudo apt-get install -y --no-install-recommends \
             libegl1 libgl1 libopengl0 libxkbcommon0 libdbus-1-3 \
-            libfontconfig1 libglib2.0-0 libportaudio2
+            libfontconfig1 libglib2.0-0 libportaudio2 \
+            libva2 libva-drm2 libpulse0
       - name: Lancer la suite de tests
         env:
           QT_QPA_PLATFORM: offscreen

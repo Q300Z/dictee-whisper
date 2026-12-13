@@ -48,6 +48,24 @@ else
     exit 1
 fi
 
+# --- 1bis. Bibliothèques Qt Multimedia (lecture audio dans l'historique) ------
+# PySide6 embarque FFmpeg, mais libQt6Multimedia exige VA-API et PulseAudio.
+if grep -q libva-drm <(ldconfig -p 2>/dev/null) && grep -q libpulse <(ldconfig -p 2>/dev/null); then
+    echo "✔ Qt Multimedia (VA-API, PulseAudio) déjà présent."
+elif [[ -n "$PKG" ]]; then
+    echo "ℹ Installation des bibliothèques Qt Multimedia…"
+    case "$PKG" in
+        pacman) sudo pacman -S --needed libva libpulse ;;
+        apt) sudo apt-get install -y libva2 libva-drm2 libpulse0 ;;
+        dnf) sudo dnf install -y libva pulseaudio-libs ;;
+        zypper) sudo zypper install -y libva2 libpulse0 ;;
+    esac
+else
+    echo "✖ Gestionnaire de paquets inconnu et bibliothèques Qt Multimedia absentes." >&2
+    echo "  Installez-les manuellement (VA-API + PulseAudio) puis relancez ce script." >&2
+    exit 1
+fi
+
 # --- 2. uv (fournit Python 3.12 si nécessaire) -------------------------------
 if command -v uv >/dev/null 2>&1; then
     UV=uv
