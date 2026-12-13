@@ -95,7 +95,14 @@ def ecrire_presse_papiers(donnees: bytes, primaire: bool = False) -> None:
     cmd = ["wl-copy", "--type", "text/plain;charset=utf-8"]
     if primaire:
         cmd.append("--primary")
-    subprocess.run(cmd, input=donnees, timeout=3, check=True)  # noqa: S603
+    try:
+        subprocess.run(cmd, input=donnees, timeout=3, check=True)  # noqa: S603
+    except subprocess.SubprocessError as exc:
+        # CalledProcessError et TimeoutExpired ne sont PAS des OSError : on les
+        # normalise pour que tous les appelants n'aient qu'un « except OSError »
+        # (cf. garde de _on_transcribed côté démon).
+        msg = f"wl-copy a échoué : {exc}"
+        raise OSError(msg) from exc
 
 
 def coller(texte: str, *, touche: str = "shift+insert", restaurer: bool = True, espace_final: bool = True) -> None:
@@ -120,4 +127,7 @@ def coller(texte: str, *, touche: str = "shift+insert", restaurer: bool = True, 
 def jouer_son(nom: str) -> None:
     fichier = Path("/usr/share/sounds/freedesktop/stereo") / f"{nom}.oga"
     if fichier.exists():
-        subprocess.Popen(["pw-play", str(fichier)], stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+        try:
+            subprocess.Popen(["pw-play", str(fichier)], stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+        except OSError:
+            log.debug("pw-play indisponible : son de fin non joué")  # jamais bloquant

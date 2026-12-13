@@ -496,7 +496,12 @@ class Daemon(QObject):
             # dernier garantit que le texte dicté reste dans le presse-papiers.
             from dictee_whisper.daemon import paste
 
-            paste.ecrire_presse_papiers(texte.encode("utf-8"))
+            try:
+                paste.ecrire_presse_papiers(texte.encode("utf-8"))
+            except OSError as exc:
+                # wl-copy absent ou en échec (hors session Wayland) : la dictée
+                # est déjà en base, on ne fait qu'avertir.
+                log.warning("Copie presse-papiers impossible : %s", exc)
         log.info("Transcription OK en %.1f s (entrée #%d)", duree, entry.id)
 
     def _on_failed(self, message: str) -> None:

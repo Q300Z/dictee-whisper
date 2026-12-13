@@ -34,3 +34,27 @@ def test_jouer_son_ne_lance_rien_si_fichier_absent(monkeypatch: pytest.MonkeyPat
     monkeypatch.setattr(Path, "exists", lambda _self: False)
     paste.jouer_son("bell")
     assert appeles == []
+
+
+def test_jouer_son_pw_play_absent_ne_lance_rien(monkeypatch: pytest.MonkeyPatch) -> None:
+    """Fichier présent mais pw-play inexistant : FileNotFoundError avalé, jamais bloquant."""
+
+    def _popen_inexistant(*_a: object, **_k: object) -> None:
+        msg = "pw-play : introuvable"
+        raise FileNotFoundError(msg)
+
+    monkeypatch.setattr(paste.subprocess, "Popen", _popen_inexistant)
+    monkeypatch.setattr(Path, "exists", lambda _self: True)
+    paste.jouer_son("bell")  # ne doit pas lever
+
+
+def test_ecrire_presse_papiers_norme_les_erreurs_subprocess(monkeypatch: pytest.MonkeyPatch) -> None:
+    """CalledProcessError/TimeoutExpired (non-OSError) sont normalisés en OSError."""
+    import subprocess
+
+    def _run_en_echec(*_a: object, **_k: object) -> None:
+        raise subprocess.CalledProcessError(returncode=1, cmd="wl-copy")
+
+    monkeypatch.setattr(paste.subprocess, "run", _run_en_echec)
+    with pytest.raises(OSError, match="wl-copy"):
+        paste.ecrire_presse_papiers(b"texte")
