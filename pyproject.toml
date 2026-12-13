@@ -4,7 +4,7 @@ build-backend = "setuptools.build_meta"
 
 [project]
 name = "dictee-whisper"
-version = "0.10.0"
+version = "0.11.0"
 description = "Dictée vocale locale Whisper pour KDE Plasma 6 : démon D-Bus, icône de zone et overlay layer-shell"
 readme = "README.md"
 license = "GPL-3.0-or-later"

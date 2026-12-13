@@ -4,6 +4,45 @@ Toutes les modifications notables de ce projet sont documentées dans ce fichier
 Le format suit [Keep a Changelog](https://keepachangelog.com/fr/1.1.0/) et le
 projet adhère au [versionnement sémantique](https://semver.org/lang/fr/).
 
+## [0.11.0] - 2026-12-13
+
+### Ajouté
+
+- Partage unifié d'enregistrements : destinations (KDE Connect, Bluetooth,
+  mail, fichier) et contenu (audio, texte, les deux), avec détection
+  externalisée des outils disponibles ;
+- Scroll infini dans la fenêtre Historique (chargement par pages OFFSET,
+  enchaînement automatique si le contenu ne remplit pas la fenêtre) ;
+- Rétention configurable `conservation_jours` (Réglages → Général ; 0 =
+  illimité) : purge en masse au démarrage du démon, fichiers audio compris ;
+- Tests de régression des angles morts : audit statique des signatures
+  `@Slot` du démon (134 tests au total), client D-Bus (chemin de repli
+  `fetch_json`/`fetch_bool`), logique pure des modèles.
+
+### Modifié
+
+- Historique : pagination LIMIT/OFFSET et COUNT(*) poussés en SQL — plus
+  aucune matérialisation de l'historique complet en mémoire ;
+- Portabilité : gardes fcntl/uinput, dégradation propre de l'overlay hors
+  KDE Wayland, erreurs subprocess normalisées, evdev en extra Linux ;
+  décision actée : rester sur Linux (PORTABILITE.md mis en attente) ;
+- CI : actions GitHub épinglées par SHA, Dependabot ajouté.
+
+### Corrigé
+
+- Historique : suppression de la ligne BDD avant le fichier audio (ordre
+  inversé — un échec de suppression fichier laissait une entrée fantôme) ;
+- Démon : annulation pendant la transcription réellement coopérative ;
+- D-Bus : signature `@Slot` de `getHistory` alignée sur ses 4 paramètres
+  (« no slot matched » côté client) ; plus d'exposition `QObject*` sur le
+  callback interne `_on_worker_destroyed` (« Pointers are not supported »
+  à chaque introspection) ;
+- Client D-Bus : une réponse inexploitable transmet le repli au callback
+  (None/False) au lieu de l'avaler — les gardes appelantes (scroll infini)
+  ne restent plus bloquées ;
+- UI : le timer d'enchaînement du scroll infini est rattaché à la fenêtre
+  (annulé si elle est détruite avant le tir).
+
 ## [0.10.0] - 2026-12-13
 
 ### Ajouté
@@ -138,5 +177,6 @@ Première version préparée pour le déploiement public.
 > Les versions antérieures (mono-fichier `dictee.py`) sont archivées hors
 > dépôt public.
 
+[0.11.0]: https://github.com/Q300Z/dictee-whisper/releases/tag/v0.11.0
 [0.10.0]: https://github.com/Q300Z/dictee-whisper/releases/tag/v0.10.0
 [0.9.0]: https://github.com/Q300Z/dictee-whisper/releases/tag/v0.9.0
