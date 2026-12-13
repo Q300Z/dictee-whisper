@@ -464,8 +464,10 @@ class Daemon(QObject):
             worker.audio_path.unlink(missing_ok=True)
         self._on_failed(message)
 
-    @Slot(QObject)
     def _on_worker_destroyed(self, obj: QObject) -> None:
+        # Pas de @Slot : ce callback interne n'a rien à faire sur D-Bus ;
+        # exposer un argument QObject* provoque le warning répété
+        # « Skipped method … Pointers are not supported: QObject* ».
         self._retiring_workers = [w for w in self._retiring_workers if w is not obj]
 
     def _set_state(self, state: State) -> None:
