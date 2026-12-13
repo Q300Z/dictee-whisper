@@ -71,6 +71,12 @@ class TranscriptionWorker(QThread):
         self.segments: list[dict[str, object]] = []
 
     def run(self) -> None:  # noqa: D102
+        if self.cancelled:
+            # Annulation arrivée avant le démarrage du thread : pas de modèle
+            # à charger, pas de transcription, et on libère le fichier audio.
+            if self.audio_path is not None:
+                self.audio_path.unlink(missing_ok=True)
+            return
         try:
             cfg = Config()
             debut = time.monotonic()
@@ -81,6 +87,7 @@ class TranscriptionWorker(QThread):
                 prompt=self.prompt,
                 compute_type=cfg.get("compute_type"),
                 cpu_threads=cfg.get_int("threads"),
+                should_stop=lambda: self.cancelled,
             )
             self.segments = items
             self.finished_ok.emit(texte, time.monotonic() - debut)
@@ -124,8 +131,9 @@ class Daemon(QObject):
         self._ptt: PTTListener | None = None
         self._ptt_signature: tuple[str, str, str] | None = None
         self._max_seconds = self.cfg.get_int("max_seconds") or 300
-        # Bouton × pendant la transcription : le résultat du worker en cours
-        # sera jeté (voir cancel() / _on_transcribed).
+        # Bouton × pendant la transcription : le worker stoppe la transcription
+        # de façon coopérative (décodage paresseux interrompu entre segments)
+        # et le résultat, même partiel, est jeté (voir cancel() / _on_worker_finished).
         self._transcription_annulee = False
 
         # Timer : arrêt automatique si durée maximale dépassée.

@@ -151,6 +151,19 @@ def load_whisper_model(model_name: str, *, compute_type: str = "int8", cpu_threa
         return WhisperModel(model_name, **opts)
 
 
+def _iter_jusqu_annulation(segments: Iterable[object], should_stop: Callable[[], bool]) -> Iterable[object]:
+    """Itère sur les segments en s'arrêtant dès que ``should_stop()`` passe à vrai.
+
+    Le décodage étant paresseux chez faster-whisper (un segment n'est décodé
+    qu'à la reprise de l'itérateur), couper l'itération évite tout décodage
+    inutile des segments suivants après une annulation.
+    """
+    for segment in segments:
+        yield segment
+        if should_stop():
+            return
+
+
 def transcribe_audio(
     audio: np.ndarray,
     *,
@@ -159,9 +172,14 @@ def transcribe_audio(
     prompt: str | None = None,
     compute_type: str = "int8",
     cpu_threads: int = 0,
+    should_stop: Callable[[], bool] | None = None,
     model: object | None = None,
 ) -> tuple[str, list[dict[str, object]]]:
-    """Normalise l'audio, transcrit avec les options longs enregistrements et renvoie (texte, segments)."""
+    """Normalise l'audio, transcrit avec les options longs enregistrements et renvoie (texte, segments).
+
+    Si ``should_stop`` est fourni, l'itération des segments est interrompue dès
+    qu'il passe à vrai (annulation) : au plus un segment supplémentaire est décodé.
+    """
     norm = normalize_audio(audio)
     if norm.size == 0:
         return "", []
@@ -181,6 +199,8 @@ def transcribe_audio(
         initial_prompt=prompt or None,
         condition_on_previous_text=False,
     )
+    if should_stop is not None:
+        raw_segments = _iter_jusqu_annulation(raw_segments, should_stop)
     fine = build_fine_segments(raw_segments)
     texte = " ".join(str(s["text"]) for s in fine).strip()
     return texte, fine
