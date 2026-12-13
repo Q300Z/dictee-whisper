@@ -17,13 +17,14 @@ import logging
 import os
 import sys
 from collections.abc import Callable
+from pathlib import Path
 
 from PySide6.QtCore import QFileSystemWatcher, QObject, QTimer, Signal, Slot
 from PySide6.QtDBus import QDBusConnection, QDBusMessage, QDBusPendingCallWatcher
 from PySide6.QtGui import QIcon
 from PySide6.QtWidgets import QApplication, QMenu, QSystemTrayIcon
 
-from dictee_whisper.config import DBUS_INTERFACE, DBUS_OBJECT, DBUS_SERVICE
+from dictee_whisper.config import DATA_DIR, DBUS_INTERFACE, DBUS_OBJECT, DBUS_SERVICE
 from dictee_whisper.ui import icons, theme
 from dictee_whisper.ui.history import HistoryWindow
 from dictee_whisper.ui.overlay import OverlayWindow
@@ -382,25 +383,56 @@ class TrayApp(QObject):
         self._settings_window.activateWindow()
 
 
+def _expose_system_qt_plugins(system_dir: str) -> None:
+    """Rend visibles au processus les catégories Qt système non critiques.
+
+    QT_PLUGIN_PATH étant exploré avant le répertoire de plugins embarqué dans
+    PySide6, exposer directement system_dir ferait charger en priorité les
+    plugins plateformes du système (ABI Qt système) contre les libs Qt
+    embarquées dans le wheel : undefined symbol « Qt_6_PRIVATE_API » → aucun
+    plugin plateforme initialisable → abort. On ne crée donc des liens que
+    pour styles/ (absent du wheel : Breeze/Union/Oxygen) et platformthemes/
+    (fournit le thème KDE Plasma, absent du wheel) ; ces catégories n'utilisent
+    que l'API publique et leur échec est non fatal. platforms/ reste fourni
+    exclusivement par le wheel.
+    """
+    target = DATA_DIR / "qt-plugins"
+    try:
+        target.mkdir(parents=True, exist_ok=True)
+        for category in ("styles", "platformthemes"):
+            src = Path(system_dir) / category
+            if not src.is_dir():
+                continue
+            dst = target / category
+            if dst.is_symlink():
+                dst.unlink()
+            elif not dst.exists():
+                dst.symlink_to(src)
+        os.environ["QT_PLUGIN_PATH"] = os.pathsep.join(
+            p for p in (str(target), os.environ.get("QT_PLUGIN_PATH", "")) if p
+        )
+    except OSError as exc:
+        log.warning("Plugins Qt système non exposés (%s) : styles intégrés", exc)
+
+
 def main() -> int:
     logging.basicConfig(level=logging.INFO, format="%(levelname)s %(message)s")
     # Sur Plasma, forcer le thème plateforme KDE (style + palette système) même si
     # l'unité systemd ne hérite pas des variables de session ; sans effet ailleurs.
     if "KDE" in os.environ.get("XDG_CURRENT_DESKTOP", ""):
         os.environ.setdefault("QT_QPA_PLATFORMTHEME", "kde")
-        # PySide6 ne charge que les plugins de son propre répertoire (aucun style
-        # n'y est embarqué) : sans ceci, l'app ne voit que les styles intégrés
-        # (Fusion/Windows) et ignore Breeze/Union/Oxygen du système. On ajoute le
-        # répertoire des plugins Qt du système pour qu'elle suive le style système.
+        # PySide6 n'embarque aucun style : sans ceci l'app ne voit que les
+        # styles intégrés (Fusion/Windows) et ignore Breeze/Union/Oxygen du
+        # système. On n'expose que styles/ et platformthemes/ (voir
+        # _expose_system_qt_plugins) pour ne pas court-circuiter les plugins
+        # plateformes du wheel avec ceux, ABI-incompatibles, du système.
         for plugin_dir in (
             "/usr/lib/qt6/plugins",
             "/usr/lib64/qt6/plugins",
             "/usr/lib/x86_64-linux-gnu/qt6/plugins",
         ):
             if os.path.isdir(plugin_dir):
-                os.environ["QT_PLUGIN_PATH"] = os.pathsep.join(
-                    p for p in (plugin_dir, os.environ.get("QT_PLUGIN_PATH", "")) if p
-                )
+                _expose_system_qt_plugins(plugin_dir)
                 break
         # Suivre explicitement le style choisi dans les réglages système
         # (kdeglobals [General]style=, ex. « Union ») ; clé absente → laisser le
