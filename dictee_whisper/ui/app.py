@@ -253,11 +253,18 @@ class TrayApp(QObject):
         super().__init__()
         self.app = app
         self.client = DaemonClient()
-        self.overlay = OverlayWindow()
-        self.overlay.stopRequested.connect(lambda: self.client.call("stop"))
-        self.overlay.cancelRequested.connect(lambda: self.client.call("cancel"))
-        self.client.modelChanged.connect(self.overlay.set_model)
-        self.client.levelsChanged.connect(self.overlay.set_levels)
+        # Overlay layer-shell : KDE Wayland uniquement. Hors KDE (Windows,
+        # Android, X11 sans layer-shell-qt) le QML échoue à se charger — on
+        # dégrade proprement (pas d'overlay) au lieu de planter le tray.
+        self.overlay: OverlayWindow | None = None
+        try:
+            self.overlay = OverlayWindow()
+            self.overlay.stopRequested.connect(lambda: self.client.call("stop"))
+            self.overlay.cancelRequested.connect(lambda: self.client.call("cancel"))
+            self.client.modelChanged.connect(self.overlay.set_model)
+            self.client.levelsChanged.connect(self.overlay.set_levels)
+        except RuntimeError as exc:
+            log.warning("Overlay indisponible (hors KDE Wayland ?) : %s", exc)
 
         # Fenêtres, créées à la demande puis conservées dans des attributs :
         # référence Python obligatoire (une QWidget PySide6 sans référence est
@@ -316,7 +323,8 @@ class TrayApp(QObject):
         self._state = "offline"
         self.tray.setIcon(self._icone("offline"))
         self.tray.setToolTip(LIBELLES["offline"])
-        self.overlay.set_state("idle")
+        if self.overlay is not None:
+            self.overlay.set_state("idle")
         self._retry.start()
 
     def _on_theme_changed(self, path: str) -> None:
@@ -335,7 +343,8 @@ class TrayApp(QObject):
         else:
             self.act_toggle.setText("Dicter")
             self.act_toggle.setIcon(icons.monochrome_icon("audio-input-microphone-symbolic", "audio-input-microphone"))
-        self.overlay.set_state(state)
+        if self.overlay is not None:
+            self.overlay.set_state(state)
 
     def _icone(self, state: str) -> QIcon:
         return icons.tray_icon(state)
