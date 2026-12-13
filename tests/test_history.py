@@ -50,6 +50,42 @@ def test_crud(tmp_path: Path) -> None:
     store.close()
 
 
+def test_suppression_retire_ligne_et_fichier(tmp_path: Path) -> None:
+    store = make_store(tmp_path)
+    wav = tmp_path / "audio.wav"
+    wav.write_bytes(b"RIFF")
+    store._conn.execute("UPDATE entries SET audio_path=? WHERE id=1", (str(wav),))  # noqa: SLF001
+    store._conn.commit()
+    assert store.delete(1) is True
+    assert store.get(1) is None
+    assert not wav.exists()
+    store.close()
+
+
+def test_suppression_fichier_deja_absent(tmp_path: Path) -> None:
+    """Un fichier déjà supprimé du disque ne doit pas empêcher la suppression BDD."""
+    store = make_store(tmp_path)
+    store._conn.execute("UPDATE entries SET audio_path=? WHERE id=1", (str(tmp_path / "disparu.wav"),))  # noqa: SLF001
+    store._conn.commit()
+    assert store.delete(1) is True
+    assert store.get(1) is None
+    store.close()
+
+
+def test_suppression_fichier_non_supprimable(tmp_path: Path) -> None:
+    """Si le fichier ne peut pas être supprimé (c'est un dossier), la ligne BDD
+    est quand même supprimée ; le fichier orphelin est seulement loggé."""
+    store = make_store(tmp_path)
+    dossier = tmp_path / "audio"
+    dossier.mkdir()
+    store._conn.execute("UPDATE entries SET audio_path=? WHERE id=1", (str(dossier),))  # noqa: SLF001
+    store._conn.commit()
+    assert store.delete(1) is True
+    assert store.get(1) is None
+    assert dossier.exists()
+    store.close()
+
+
 def test_segments_persistance_et_migration(tmp_path: Path) -> None:
     db = tmp_path / "legacy.db"
     conn = sqlite3.connect(str(db))

@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import json
+import logging
 import sqlite3
 import threading
 from dataclasses import dataclass, field
@@ -10,6 +11,8 @@ from datetime import datetime
 from pathlib import Path
 
 from dictee_whisper.config import HISTORY_DB
+
+log = logging.getLogger("dictee.history")
 
 SCHEMA = """
 CREATE TABLE IF NOT EXISTS entries (
@@ -123,14 +126,22 @@ class HistoryStore:
         return _row_to_entry(row) if row else None
 
     def delete(self, entry_id: int) -> bool:
-        entry = self.get(entry_id)
-        if entry is None:
-            return False
-        if entry.audio_path:
-            Path(entry.audio_path).unlink(missing_ok=True)
+        """Supprime une entrée : d'abord la ligne BDD (validée), puis le fichier
+        audio. L'ordre inverse laisserait, après un crash entre les deux, une
+        entrée fantôme pointant vers un fichier absent ; un fichier orphelin,
+        lui, est inoffensif et récupérable par une purge ultérieure."""
         with self._lock:
+            row = self._conn.execute("SELECT audio_path FROM entries WHERE id=?", (entry_id,)).fetchone()
+            if row is None:
+                return False
+            audio_path = row["audio_path"]
             self._conn.execute("DELETE FROM entries WHERE id=?", (entry_id,))
             self._conn.commit()
+        if audio_path:
+            try:
+                Path(audio_path).unlink(missing_ok=True)
+            except OSError:
+                log.warning("Fichier audio orphelin après suppression de l'entrée %s : %s", entry_id, audio_path)
         return True
 
     def total_size(self) -> int:
