@@ -174,3 +174,15 @@ def test_seek_bar_et_surlignage_carte() -> None:
     carte._on_hover_time(-1.0)  # noqa: SLF001
     assert carte._texte.textFormat() == Qt.TextFormat.PlainText  # noqa: SLF001
     assert carte._texte.text() == "Premier mot deuxième phrase"  # noqa: SLF001
+
+
+def test_carte_audio_null_ne_devient_pas_la_chaine_none() -> None:
+    """Colonne audio SQL à NULL : le chemin ne doit JAMAIS devenir la chaîne « None ».
+
+    Sans ce garde-fou, les garde ``if self._audio_path:`` (détection de parole,
+    peaks, partage) verraient une valeur truthy bidon et le partage émettrait
+    un faux chemin.
+    """
+    carte = _EntryCard([2, "2026-12-13T00:00:00", 3.0, "Texte", "small", 512, None, []])
+    assert carte._audio_path == ""  # noqa: SLF001
+    assert not carte._bouton_lire.isEnabled()  # noqa: SLF001

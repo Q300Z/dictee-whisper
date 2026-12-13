@@ -4,8 +4,8 @@ Widgets natifs Qt : style et palette viennent du thème système (Breeze via
 KDEPlasmaPlatformTheme6), aucun CSS. Structure alignée sur les maquettes
 .stitch/designs/history.html et history-weeks.html — entrées séparées par une
 ligne légère, transcription dépliable en ligne (panneau extensible), tri par
-date, export .txt/.wav/.zip et partage KDE Connect — mais rendu délégué au
-système, même principe que l'overlay.
+date, export .txt/.wav/.zip et partage unifié (KDE Connect, Bluetooth, mail ou
+fichier) — mais rendu délégué au système, même principe que l'overlay.
 
 Données : appel D-Bus asynchrone ``getHistory`` (réponse JSON, cf. piège
 QDBusArgument dans NOTES.md). Rafraîchissement à l'ouverture, à la recherche
@@ -18,6 +18,7 @@ from __future__ import annotations
 import html
 import logging
 import shutil
+import tempfile
 import wave
 import zipfile
 from collections.abc import Callable
@@ -34,10 +35,8 @@ from PySide6.QtWidgets import (
     QFileDialog,
     QFrame,
     QHBoxLayout,
-    QInputDialog,
     QLabel,
     QLineEdit,
-    QMenu,
     QMessageBox,
     QPushButton,
     QScrollArea,
@@ -50,6 +49,15 @@ from PySide6.QtWidgets import (
 
 from dictee_whisper.config import RECORDINGS_DIR
 from dictee_whisper.ui import icons
+from dictee_whisper.ui.partage import (
+    DialoguePartage,
+    commande_bluetooth,
+    commande_kdeconnect,
+    commande_mail,
+    fichiers_a_transmettre,
+    parser_appareils_bluetooth,
+    parser_appareils_kdeconnect,
+)
 
 log = logging.getLogger("dictee.ui.history")
 
@@ -456,8 +464,7 @@ class _EntryCard(QFrame):
     playRequested = Signal(int, str)  # id, chemin audio
     seekRequested = Signal(int, int)  # id, position ms
     deleteRequested = Signal(int)
-    exportRequested = Signal(int, str, str, str)  # id, format (txt/wav/zip), texte, audio
-    shareRequested = Signal(int, str)  # id, chemin audio (KDE Connect)
+    partageRequested = Signal(int, str, str)  # id, texte, chemin audio
 
     def __init__(self, entry: list, parent: QWidget | None = None) -> None:
         super().__init__(parent)
@@ -466,7 +473,10 @@ class _EntryCard(QFrame):
         raw_segments = entry[7] if len(entry) > 7 and isinstance(entry[7], list) else []
         self._raw_text = str(texte)
         self._duree_s = float(duree_s)
-        self._audio_path = str(audio)
+        # Chemin audio « brut » : jamais la chaîne "None" si la colonne SQL est NULL,
+        # sinon les garde `if self._audio_path:` (détection de parole, peaks, partage)
+        # voient une valeur truthy bidon.
+        self._audio_path = str(audio) if audio else ""
         self._segments: list[dict[str, object]] = list(raw_segments)
         self._speech_checked = bool(self._segments)
         self._peaks_loaded = False
@@ -566,28 +576,13 @@ class _EntryCard(QFrame):
         bouton_supprimer.clicked.connect(lambda: self.deleteRequested.emit(entry_id))
         meta.addWidget(bouton_supprimer)
 
-        # Export (maquette : menu « Exporter » avec .txt/.wav/.zip).
-        bouton_export = QToolButton()
-        bouton_export.setText("Exporter")
-        bouton_export.setToolTip("Exporter la dictée : transcription, audio ou les deux")
-        bouton_export.setPopupMode(QToolButton.ToolButtonPopupMode.InstantPopup)
-        menu_export = QMenu(bouton_export)
-        for libelle, format_export in (
-            ("Transcription (.txt)…", "txt"),
-            ("Audio (.wav)…", "wav"),
-            ("Tout (.zip)…", "zip"),
-        ):
-            action = menu_export.addAction(libelle)
-            action.triggered.connect(
-                lambda _checked, fmt=format_export: self.exportRequested.emit(entry_id, fmt, texte, audio)
-            )
-        bouton_export.setMenu(menu_export)
-        meta.addWidget(bouton_export)
-
-        # Partage direct vers les appareils KDE Connect appairés.
-        bouton_partager = self._bouton_action("document-share", "Partager l'audio via KDE Connect")
-        bouton_partager.setEnabled(bool(audio))
-        bouton_partager.clicked.connect(lambda: self.shareRequested.emit(entry_id, audio))
+        # Partage unifié : un seul bouton — le dialogue choisit le contenu
+        # (audio, texte, les deux) et la destination (appareil, mail, fichier).
+        bouton_partager = self._bouton_action(
+            "document-share", "Partager ou exporter la dictée (appareil, mail ou fichier)"
+        )
+        bouton_partager.setText("Partager")
+        bouton_partager.clicked.connect(lambda: self.partageRequested.emit(entry_id, self._raw_text, self._audio_path))
         meta.addWidget(bouton_partager)
 
         layout.addLayout(meta)
@@ -703,6 +698,11 @@ class _EntryCard(QFrame):
     def entry_id(self) -> int:  # noqa: N802 — convenu Qt
         return int(self._entry[0])
 
+    @property
+    def date_iso(self) -> str:
+        """Date ISO de l'entrée (telle que fournie par le démon)."""
+        return str(self._entry[1])
+
 
 class HistoryWindow(QWidget):
     """Fenêtre principale d'historique (non modale, icône système)."""
@@ -718,10 +718,16 @@ class HistoryWindow(QWidget):
         self._app = app
         self._open_settings = open_settings
         self._playing_id: int | None = None
-        # Partage KDE Connect (processus asynchrones ; références conservées : GC Python).
-        self._kde_proc: QProcess | None = None
-        self._kde_audio = ""
-        self._kde_nom = ""
+        # Partage unifié (processus asynchrones ; références conservées : piège GC).
+        self._proc: QProcess | None = None  # dernier processus lancé par _lancer
+        self._proc_partage: QProcess | None = None  # partage en cours (garde anti-concurrence)
+        self._proc_kde_detect: QProcess | None = None
+        self._proc_bt_detect: QProcess | None = None
+        self._dialogue_partage: DialoguePartage | None = None
+        self._detec_kde: list[tuple[str, str]] = []
+        self._detec_bt: list[tuple[str, str]] = []
+        self._kde_outil_dispo = False
+        self._bt_outil_dispo = False
 
         # Lecteur audio (une seule lecture à la fois).
         self._audio_output = QAudioOutput(self)
@@ -920,8 +926,7 @@ class HistoryWindow(QWidget):
             carte.playRequested.connect(self._on_play)
             carte.seekRequested.connect(self._on_seek)
             carte.deleteRequested.connect(self._on_delete)
-            carte.exportRequested.connect(self._on_export)
-            carte.shareRequested.connect(self._on_share)
+            carte.partageRequested.connect(self._on_partager)
             if self._playing_id == entry[0]:
                 playing = self._player.playbackState() == QMediaPlayer.PlaybackState.PlayingState
                 carte.setPlaybackState(True, playing)
@@ -1023,9 +1028,211 @@ class HistoryWindow(QWidget):
             self._last_dur_ms = 0
             self._maj_icone_lecture()
 
-    @Slot(int, str, str, str)
-    def _on_export(self, _entry_id: int, format_export: str, texte: str, audio: str) -> None:
-        """Export fichier : transcription (.txt), audio (.wav) ou les deux (.zip)."""
+    # -- Partage unifié -------------------------------------------------------- #
+    @Slot(int, str, str)
+    def _on_partager(self, entry_id: int, texte: str, audio: str) -> None:
+        """Ouvre le dialogue de partage unifié et lance la détection des appareils."""
+        date_iso = self._date_entree(entry_id)
+        titre = "Partager la dictée"
+        if date_iso:
+            try:
+                dt = datetime.fromisoformat(date_iso)
+                titre = f"Partager la dictée du {QLocale.system().toString(dt, 'd MMM yyyy HH:mm')}"
+            except ValueError:
+                titre = f"Partager la dictée du {date_iso}"
+        dialogue = DialoguePartage(texte, audio or None, self)
+        dialogue.setWindowTitle(titre)
+        dialogue.confirme.connect(
+            lambda contenu, destination: self._executer_partage(contenu, destination, texte, audio, date_iso)
+        )
+        self._dialogue_partage = dialogue
+        # Détection asynchrone pendant que le dialogue reste ouvert ; les
+        # résultats sont injectés via definir_appareils dès disponibles.
+        self._lancer_detections()
+        dialogue.exec()
+        self._dialogue_partage = None  # d'abord détacher, puis libérer (pas de fuite à chaque ouverture)
+        dialogue.deleteLater()
+
+    def _date_entree(self, entry_id: int) -> str | None:
+        """Renvoie la date ISO de l'entrée si sa carte est encore affichée."""
+        for carte in self._page.findChildren(_EntryCard):
+            if carte.entry_id == entry_id:
+                return carte.date_iso
+        return None
+
+    def _lancer_detections(self) -> None:
+        """Lance la détection KDE Connect / Bluetooth (QProcess asynchrones)."""
+        self._detec_kde = []
+        self._detec_bt = []
+        # L'outil d'envoi Bluetooth est blueman-sendto ; sa présence est vérifiée
+        # localement (bluetoothctl sert seulement à lister les appareils).
+        self._kde_outil_dispo = shutil.which("kdeconnect-cli") is not None
+        self._bt_outil_dispo = shutil.which("blueman-sendto") is not None
+        a_lancer = False
+        if self._kde_outil_dispo:
+            self._proc_kde_detect = self._lancer(
+                "kdeconnect-cli", ["--list-available", "--id-name-only"], self._fin_detection_kde, delai_garde_ms=30_000
+            )
+            a_lancer = True
+        if shutil.which("bluetoothctl") is not None:
+            self._proc_bt_detect = self._lancer(
+                "bluetoothctl", ["devices"], self._fin_detection_bt, delai_garde_ms=30_000
+            )
+            a_lancer = True
+        if not a_lancer:
+            # Aucun outil de détection : débloque quand même le dialogue.
+            self._maj_appareils_dialogue()
+
+    def _fin_detection_kde(self, code: int, _statut: object, proc: QProcess) -> None:
+        del code  # code non exploitable ici : une sortie vide débloque l'UI
+        sortie = bytes(proc.readAllStandardOutput()).decode("utf-8", "replace")
+        self._detec_kde = parser_appareils_kdeconnect(sortie)
+        self._maj_appareils_dialogue()
+
+    def _fin_detection_bt(self, code: int, _statut: object, proc: QProcess) -> None:
+        del code
+        sortie = bytes(proc.readAllStandardOutput()).decode("utf-8", "replace")
+        self._detec_bt = parser_appareils_bluetooth(sortie)
+        self._maj_appareils_dialogue()
+
+    def _maj_appareils_dialogue(self) -> None:
+        """Transmet les résultats au dialogue, même en cas d'échec (débloque l'UI)."""
+        dialogue = self._dialogue_partage
+        if dialogue is None:
+            return
+        dialogue.definir_appareils(self._detec_kde, self._detec_bt, self._kde_outil_dispo, self._bt_outil_dispo)
+
+    def _lancer(
+        self,
+        programme: str,
+        arguments: list[str],
+        gestionnaire: Callable[[int, object, QProcess], None],
+        delai_garde_ms: int = 0,
+    ) -> QProcess:
+        """Lance un programme de façon asynchrone (jamais bloquant).
+
+        - référence conservée (`self._proc`) tant que le processus tourne (piège GC) ;
+        - le QProcess est passé au gestionnaire : chaque handler lit SON processus,
+          même si un nouveau remplace l'attribut entre-temps ;
+        - `delai_garde_ms` > 0 : garde de temporisation → le processus est tué
+          s'il est toujours vivant au délai (évite un verrouillage silencieux).
+        """
+        ancien = self._proc
+        if ancien is not None and ancien.state() == QProcess.ProcessState.NotRunning:
+            ancien.deleteLater()  # pas d'accumulation de QProcess morts
+        proc = QProcess(self)
+        proc.finished.connect(lambda code, statut: gestionnaire(code, statut, proc))
+        proc.start(programme, arguments)
+        self._proc = proc
+        if delai_garde_ms:
+            garde = QTimer(self)
+            garde.setSingleShot(True)
+
+            def _timeout() -> None:
+                if proc.state() == QProcess.ProcessState.Running:
+                    proc.kill()
+
+            garde.timeout.connect(_timeout)
+            garde.start(delai_garde_ms)
+        return proc
+
+    def _executer_partage(
+        self, contenu: str, destination: tuple, texte: str, audio: str, date_iso: str | None = None
+    ) -> None:
+        """Exécute le transfert selon le contenu et la destination choisis."""
+        if destination[0] == "fichier":
+            # L'export fichier n'a besoin d'aucun processus : toujours disponible,
+            # même pendant un envoi en cours.
+            self._exporter_fichier(contenu, texte, audio)
+            return
+        if self._proc_partage is not None and self._proc_partage.state() == QProcess.ProcessState.Running:
+            QMessageBox.information(self, "Partage en cours", "Un partage est déjà en cours ; patientez sa fin.")
+            return  # partage déjà en cours : éviter deux processus concurrents
+        dossier = Path(tempfile.mkdtemp(prefix="dictee-partage-"))
+        try:
+            fichiers = fichiers_a_transmettre(contenu, texte, audio or None, dossier)
+        except (ValueError, OSError) as exc:
+            shutil.rmtree(dossier, ignore_errors=True)  # pas de dossier orphelin
+            QMessageBox.warning(self, "Partage impossible", str(exc))
+            return
+        if destination[0] == "mail":
+            self._partir_par_mail(fichiers, dossier, date_iso)
+            return
+        # ("kde", id, nom) ou ("bt", mac, nom)
+        titre = "KDE Connect" if destination[0] == "kde" else "Bluetooth"
+        nom = str(destination[2])
+        if destination[0] == "kde":
+            programme = "kdeconnect-cli"
+            commande = commande_kdeconnect(str(destination[1]), fichiers[0])
+        else:
+            programme = "blueman-sendto"
+            commande = commande_bluetooth(str(destination[1]), fichiers)
+        proc = self._lancer(
+            programme,
+            commande,
+            lambda code, _s, p: self._fin_partage(code, p, dossier, contenu, nom, titre),
+            delai_garde_ms=180_000,
+        )
+        self._proc_partage = proc
+
+    def _partir_par_mail(self, fichiers: list[Path], dossier: Path, date_iso: str | None) -> None:
+        """Prépare un message dans le client mail (xdg-email) avec les fichiers joints."""
+        sujet = "Dictée Whisper"
+        if date_iso:
+            try:
+                dt = datetime.fromisoformat(date_iso)
+                sujet = f"Dictée du {QLocale.system().toString(dt, 'd MMMM yyyy')}"
+            except ValueError:
+                sujet = f"Dictée du {date_iso}"
+        proc = self._lancer(
+            "xdg-email",
+            commande_mail(fichiers, sujet),
+            lambda code, _s, p: self._fin_mail(code, p, dossier),
+            delai_garde_ms=180_000,
+        )
+        self._proc_partage = proc
+
+    def _fin_mail(self, code: int, proc: QProcess, dossier: Path) -> None:
+        """Fin du partage par mail : message + nettoyage DIFFÉRÉ du dossier temporaire.
+
+        Nettoyage différé : certains clients mail lisent les pièces jointes après
+        le départ de xdg-email ; une suppression immédiate risquerait de les
+        faire disparaître avant lecture.
+        """
+        QTimer.singleShot(60_000, lambda: shutil.rmtree(dossier, ignore_errors=True))
+        if code == 0:
+            QMessageBox.information(self, "Mail", "Message préparé dans le client mail.")
+            return
+        stderr = bytes(proc.readAllStandardError()).decode("utf-8", "replace").strip()
+        detail = f"\n{stderr[:300]}" if stderr else ""
+        QMessageBox.warning(self, "Mail", f"L'ouverture du client mail a échoué (code {code}).{detail}")
+
+    def _fin_partage(self, code: int, proc: QProcess, dossier: Path, contenu: str, nom: str, titre: str) -> None:
+        """Fin du partage vers un appareil (KDE Connect / Bluetooth) : message + nettoyage."""
+        shutil.rmtree(dossier, ignore_errors=True)
+        if code == 0:
+            QMessageBox.information(self, titre, self._message_envoi(contenu, nom))
+            return
+        stderr = bytes(proc.readAllStandardError()).decode("utf-8", "replace").strip()
+        detail = f"\n{stderr[:300]}" if stderr else ""
+        QMessageBox.warning(
+            self,
+            titre,
+            f"L'envoi à « {nom} » a échoué (code {code}).{detail}\n"
+            "Vérifiez que l'appareil est déverrouillé, joignable et que l'application correspondante y est lancée.",
+        )
+
+    @staticmethod
+    def _message_envoi(contenu: str, nom: str) -> str:
+        """Message de fin adapté au contenu réellement transmis."""
+        if contenu == "wav":
+            return f"Audio envoyé à « {nom} »."
+        if contenu == "txt":
+            return f"Transcription envoyée à « {nom} »."
+        return f"Audio et transcription envoyés à « {nom} »."
+
+    def _exporter_fichier(self, format_export: str, texte: str, audio: str) -> None:
+        """Export fichier (destination « fichier ») : .txt, .wav ou .zip."""
         base = Path(audio).stem if audio else "dictée"
         try:
             if format_export == "txt":
@@ -1053,72 +1260,6 @@ class HistoryWindow(QWidget):
                         archive.write(audio, arcname=Path(audio).name, compress_type=zipfile.ZIP_STORED)
         except OSError as exc:
             QMessageBox.warning(self, "Export impossible", str(exc))
-
-    # -- Partage KDE Connect ---------------------------------------------------- #
-    def _on_share(self, _entry_id: int, audio: str) -> None:
-        """Envoie le fichier audio aux appareils KDE Connect (via kdeconnect-cli)."""
-        if self._kde_proc is not None and self._kde_proc.state() == QProcess.ProcessState.Running:
-            return  # partage déjà en cours : éviter deux processus concurrents
-        if shutil.which("kdeconnect-cli") is None:
-            QMessageBox.information(
-                self,
-                "Partage KDE Connect",
-                "kdeconnect-cli est introuvable : installez le paquet « kdeconnect » pour utiliser cette fonction.",
-            )
-            return
-        if not audio or not Path(audio).exists():
-            QMessageBox.warning(self, "Partage impossible", "Le fichier audio de cette dictée n'existe plus.")
-            return
-        self._kde_audio = audio
-        self._kde_lancer(["--list-available", "--id-name-only"], self._kde_devices_listes)
-
-    def _kde_lancer(self, arguments: list[str], gestionnaire: Callable[[int, object], None]) -> None:
-        """Lance kdeconnect-cli de façon asynchrone (jamais bloquant) ; référence conservée."""
-        proc = QProcess(self)
-        proc.finished.connect(gestionnaire)
-        proc.start("kdeconnect-cli", arguments)
-        self._kde_proc = proc
-
-    def _kde_devices_listes(self, code: int, _statut: object) -> None:
-        sortie = bytes(self._kde_proc.readAllStandardOutput()).decode("utf-8", "replace")
-        appareils = []
-        for ligne in sortie.splitlines():
-            ligne = ligne.strip()
-            if ligne:
-                identifiant, _, nom = ligne.partition(" ")
-                appareils.append((identifiant, nom or identifiant))
-        del code  # code d'erreur non exploitable ici : la sortie vide suffit
-        if not appareils:
-            QMessageBox.information(
-                self,
-                "Partage KDE Connect",
-                "Aucun périphérique KDE Connect appairé et joignable.\n"
-                "Associez un appareil depuis KDE Connect (icône dans la zone de notification).",
-            )
-            return
-        if len(appareils) == 1:
-            self._kde_partager(*appareils[0])
-            return
-        noms = [nom for _identifiant, nom in appareils]
-        choix, valide = QInputDialog.getItem(self, "Partager via KDE Connect", "Périphérique :", noms, 0, False)
-        if valide:
-            self._kde_partager(appareils[noms.index(choix)][0], choix)
-
-    def _kde_partager(self, identifiant: str, nom: str) -> None:
-        self._kde_nom = nom
-        self._kde_lancer(["--device", identifiant, "--share", self._kde_audio], self._kde_fin_partage)
-
-    def _kde_fin_partage(self, code: int, _statut: object) -> None:
-        nom = self._kde_nom
-        if code == 0:
-            QMessageBox.information(self, "KDE Connect", f"Fichier audio envoyé à « {nom} ».")
-        else:
-            QMessageBox.warning(
-                self,
-                "KDE Connect",
-                f"Le partage avec « {nom} » a échoué (code {code}).\n"
-                "Vérifiez que l'appareil est déverrouillé et que KDE Connect y est lancé.",
-            )
 
     def _on_delete(self, entry_id: int) -> None:
         bouton = QMessageBox.question(

@@ -36,7 +36,9 @@ machine, puis collé dans le champ actif.
   focus clavier.
 - **Historique** : chaque transcription est archivée (SQLite) avec son audio ;
   recherche plein texte, tri, copie, lecture, export `.txt` / `.wav` / `.zip`,
-  suppression. Partage direct vers un appareil Android via KDE Connect.
+  suppression. Partage unifié (bouton « Partager ») : audio, transcription ou
+  les deux, vers un appareil KDE Connect, un appareil Bluetooth, le client
+  mail ou un fichier.
 - **Réglages** : langue, modèle Whisper (téléchargement depuis l'interface),
   microphone, durée maximale, collage automatique, son d'alerte, notifications,
   accès direct aux raccourcis Plasma.
