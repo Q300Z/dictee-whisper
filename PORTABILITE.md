@@ -1,5 +1,13 @@
 # Audit de portabilité — Android / Windows
 
+> **Statut (2026-12-13) : MIS EN ATTENTE — décision utilisateur : le projet reste
+> sur Linux.** Les étapes 1–3 (gardes `paste.py`, dégradation propre de l'overlay,
+> détection des outils externalisée) sont déjà faites et **profitent aussi à
+> Linux** (gestion d'erreurs plus robuste) ; elles restent en place. Les étapes
+> 4–6 (mode autonome sans D-Bus, PTT Windows, packaging Android) sont annulées
+> pour l'instant. Ce document est conservé comme référence si la question se
+> reposait un jour.
+
 Date : 2026-12-13 — périmètre : branche `dev`, après `d1e910e` (partage unifié).
 
 ## Contexte décisionnaire (source : docs KDE, /tmp/opencode/kde-docs/)
