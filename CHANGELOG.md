@@ -4,6 +4,18 @@ Toutes les modifications notables de ce projet sont documentées dans ce fichier
 Le format suit [Keep a Changelog](https://keepachangelog.com/fr/1.1.0/) et le
 projet adhère au [versionnement sémantique](https://semver.org/lang/fr/).
 
+## [0.11.1] - 2026-12-14
+
+### Corrigé
+
+- Interface de zone : plus de core dump en boucle au lancement sous Plasma.
+  `QT_PLUGIN_PATH` n'expose désormais que les catégories `styles/` et
+  `platformthemes/` du système (liens symboliques dans
+  `~/.local/share/dictee-whisper/qt-plugins/`) ; les plugins plateformes
+  viennent exclusivement du wheel PySide6. Auparavant, les plugins
+  plateformes du système (ABI Qt distincte) échouaient contre `libQt6Core`
+  embarqué — undefined symbol `Qt_6_PRIVATE_API` → abort.
+
 ## [0.11.0] - 2026-12-13
 
 ### Ajouté
@@ -177,6 +189,7 @@ Première version préparée pour le déploiement public.
 > Les versions antérieures (mono-fichier `dictee.py`) sont archivées hors
 > dépôt public.
 
+[0.11.1]: https://github.com/Q300Z/dictee-whisper/releases/tag/v0.11.1
 [0.11.0]: https://github.com/Q300Z/dictee-whisper/releases/tag/v0.11.0
 [0.10.0]: https://github.com/Q300Z/dictee-whisper/releases/tag/v0.10.0
 [0.9.0]: https://github.com/Q300Z/dictee-whisper/releases/tag/v0.9.0
