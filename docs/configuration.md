@@ -17,6 +17,7 @@ reprend sa valeur par défaut.
 | `compute_type` | `int8` | Précision de calcul (`int8`, `float16`…). `int8` est le meilleur compromis vitesse/mémoire. |
 | `threads` | `0` | Threads de calcul ; `0` = automatique. |
 | `max_seconds` | `300` | Durée maximale d'un enregistrement (secondes). |
+| `conservation_jours` | `0` | Rétention de l'historique : au démarrage du démon, les dictées plus vieilles que cette durée (texte **et** fichier audio) sont supprimées. `0` = conservation illimitée. Réglable dans Réglages → Général. |
 | `prompt` | *(vide)* | Texte d'amorçage optionnel transmis au modèle (vocabulaire attendu, par exemple). |
 | `microphone` | *(vide)* | Périphérique de capture ; vide = détection automatique. La liste des micros est dans Réglages → Général. |
 

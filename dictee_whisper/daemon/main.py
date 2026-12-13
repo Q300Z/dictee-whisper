@@ -13,6 +13,7 @@ import os
 import sys
 import threading
 import time
+from datetime import datetime, timedelta
 from enum import StrEnum
 from pathlib import Path
 
@@ -115,6 +116,7 @@ class Daemon(QObject):
         ensure_dirs()
         self.cfg = Config()
         self.history = HistoryStore()
+        self._appliquer_retention()  # purge au démarrage si conservation_jours > 0
         self.models = ModeleManager()
         self.recorder = Recorder(device=self.cfg.get("microphone") or None)
         self.state = State.IDLE
@@ -171,6 +173,22 @@ class Daemon(QObject):
         self._heartbeat.start()
 
         self._start_ptt()
+
+    def _appliquer_retention(self) -> None:
+        """Supprime au démarrage les entrées plus vieilles que ``conservation_jours``
+        (0 = illimité, défaut), fichier audio compris. Ne doit jamais empêcher le
+        démon de démarrer."""
+        jours = self.cfg.get_int("conservation_jours")
+        if jours <= 0:
+            return
+        cutoff = (datetime.now() - timedelta(days=jours)).isoformat(timespec="seconds")
+        try:
+            n = self.history.purge_older_than(cutoff)
+        except Exception:  # la rétention est un best effort au démarrage
+            log.exception("Purge de rétention échouée")
+            return
+        if n:
+            log.info("Rétention : %d entrée(s) de plus de %d jour(s) supprimée(s)", n, jours)
 
     # -- Raccourci clavier (evdev) ---------------------------------------------- #
     def _start_ptt(self) -> None:

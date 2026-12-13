@@ -171,6 +171,29 @@ class HistoryStore:
             row = self._conn.execute("SELECT COALESCE(SUM(size_bytes),0) AS s FROM entries").fetchone()
         return int(row["s"])
 
+    def purge_older_than(self, cutoff_iso: str) -> int:
+        """Supprime les entrées créées strictement avant ``cutoff_iso`` (ISO 8601),
+        fichier audio compris. Même ordre que delete() : lignes BDD validées
+        d'abord, puis fichiers (un orphelin est inoffensif, loggé). Renvoie le
+        nombre d'entrées supprimées."""
+        with self._lock:
+            rows = self._conn.execute(
+                "SELECT id, audio_path FROM entries WHERE created_at < ?", (cutoff_iso,)
+            ).fetchall()
+            ids = [int(r["id"]) for r in rows]
+            if not ids:
+                return 0
+            self._conn.executemany("DELETE FROM entries WHERE id=?", [(i,) for i in ids])
+            self._conn.commit()
+        for row in rows:
+            audio = row["audio_path"]
+            if audio:
+                try:
+                    Path(audio).unlink(missing_ok=True)
+                except OSError:
+                    log.warning("Fichier audio orphelin après purge : %s", audio)
+        return len(ids)
+
     def list_pending_migration(self, target_version: int) -> list[Entry]:
         with self._lock:
             rows = self._conn.execute(

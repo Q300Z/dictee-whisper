@@ -152,7 +152,7 @@ Pour réanalyser d'anciens enregistrements avec la segmentation précise :
 
 Fichier : `~/.config/dictee-whisper/dictee.conf` (INI, modifiable à chaud depuis
 les Réglages). Principales clés : `model`, `lang`, `microphone`, `max_seconds`,
-`ptt_key`, `shortcut_mode`, `auto_paste`, `paste_key`. Détail complet dans
+`conservation_jours`, `ptt_key`, `shortcut_mode`, `auto_paste`, `paste_key`. Détail complet dans
 [docs/configuration.md](docs/configuration.md).
 
 ## Développement

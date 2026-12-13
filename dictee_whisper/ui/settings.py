@@ -210,6 +210,15 @@ class SettingsWindow(QWidget):
         self._spin_duree.setToolTip("Arrêt automatique de l'enregistrement au-delà de cette durée")
         form.addRow("Durée maximale :", self._spin_duree)
 
+        # Rétention de l'historique (appliquée au démarrage du démon).
+        self._spin_conservation = QSpinBox()
+        self._spin_conservation.setRange(0, 3650)
+        self._spin_conservation.setToolTip(
+            "Durée de conservation des dictées (texte et fichier audio), appliquée\n"
+            "au démarrage du démon. 0 = conservation illimitée."
+        )
+        form.addRow("Conservation :", self._spin_conservation)
+
         # Son d'alerte + test.
         ligne_son = QHBoxLayout()
         ligne_son.setContentsMargins(0, 0, 0, 0)
@@ -308,6 +317,8 @@ class SettingsWindow(QWidget):
         self._langue.setCurrentIndex(_index_valeur(self._langue, cfg.get("lang", "fr")))
         with contextlib.suppress(ValueError):
             self._spin_duree.setValue(int(cfg.get("max_seconds", "300")))
+        with contextlib.suppress(ValueError):
+            self._spin_conservation.setValue(int(cfg.get("conservation_jours", "0")))
         self._chk_alerte.setChecked(cfg.get("alert_sound", "1") == "1")
         self._notification.setCurrentIndex(_index_valeur(self._notification, cfg.get("notify_when", "not_focused")))
         self._chk_presse_papiers.setChecked(cfg.get("copy_to_clipboard", "1") == "1")
@@ -433,6 +444,7 @@ class SettingsWindow(QWidget):
                 "microphone": str(self._micro.currentData() or ""),
                 "lang": str(self._langue.currentData() or ""),
                 "max_seconds": str(self._spin_duree.value()),
+                "conservation_jours": str(self._spin_conservation.value()),
                 "alert_sound": "1" if self._chk_alerte.isChecked() else "0",
                 "notify_when": str(self._notification.currentData()),
                 "copy_to_clipboard": "1" if self._chk_presse_papiers.isChecked() else "0",

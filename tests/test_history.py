@@ -69,6 +69,22 @@ def test_count_avec_filtres(tmp_path: Path) -> None:
     store.close()
 
 
+def test_purge_older_than(tmp_path: Path) -> None:
+    """Purge des entrées antérieures au cutoff : lignes BDD + fichiers audio."""
+    store = make_store(tmp_path)  # created_at : 2026-01-01/02/03 (ids 1/2/3)
+    wav = tmp_path / "vieux.wav"
+    wav.write_bytes(b"RIFF")
+    store._conn.execute("UPDATE entries SET audio_path=? WHERE id=1", (str(wav),))  # noqa: SLF001
+    store._conn.commit()
+    assert store.purge_older_than("2026-01-02T00:00:00") == 1
+    assert store.get(1) is None
+    assert store.count() == 2
+    assert not wav.exists()  # le fichier audio suit la ligne supprimée
+    assert store.purge_older_than("2030-01-01T00:00:00") == 2
+    assert store.count() == 0
+    store.close()
+
+
 def test_suppression_retire_ligne_et_fichier(tmp_path: Path) -> None:
     store = make_store(tmp_path)
     wav = tmp_path / "audio.wav"

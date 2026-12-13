@@ -71,6 +71,7 @@ DEFAULTS: dict[str, str] = {
     "cancel_key": "",  # ex. "KEY_ESC" ; vide = désactivé
     "shortcut_mode": "hold",  # hold (maintenir, PTT) | toggle (appuyer / ré-appuyer)
     "tray_icon": "1",
+    "conservation_jours": "0",  # rétention historique au démarrage du démon ; 0 = illimité
 }
 
 
