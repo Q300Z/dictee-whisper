@@ -472,12 +472,23 @@ class Daemon(QObject):
         )
         self.entryAdded.emit(entry.id)
         if self.cfg.get_bool("auto_paste"):
-            coller(
-                texte,
-                touche=self.cfg.get("paste_key"),
-                restaurer=self.cfg.get_bool("restore_clipboard"),
-                espace_final=self.cfg.get_bool("trailing_space"),
-            )
+            # Garde défensive : la transcription et l'entrée en base sont déjà
+            # sauvegardées ; un échec de collage (plateforme sans uinput/wl-copy,
+            # périphérique indisponible) ne doit pas faire « perdre » le résultat.
+            try:
+                coller(
+                    texte,
+                    touche=self.cfg.get("paste_key"),
+                    restaurer=self.cfg.get_bool("restore_clipboard"),
+                    espace_final=self.cfg.get_bool("trailing_space"),
+                )
+            except (OSError, RuntimeError) as exc:
+                log.warning("Collage automatique impossible : %s", exc)
+                self.notify.emit(
+                    "Dictée",
+                    f"Dictée enregistrée, mais le collage a échoué : {exc}",
+                    "dialog-warning",
+                )
         if self.cfg.get_bool("copy_to_clipboard"):
             # APRÈS le collage : coller(..., restaurer=True) réécrit l'ancien
             # presse-papiers ~0,5 s après le collage ; une copie effectuée

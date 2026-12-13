@@ -1,14 +1,27 @@
-"""Presse-papiers Wayland + clavier virtuel uinput (extraction de dictee.py)."""
+"""Presse-papiers Wayland + clavier virtuel uinput (extraction de dictee.py).
+
+Ce module est importable sur toute plateforme (Windows/Android compris) : les
+facettes Linux-spécifiques (fcntl, /dev/uinput, wl-paste/wl-copy, pw-play) sont
+détectées à l'usage et lèvent une erreur explicite si indisponibles, afin que
+l'import de ``daemon.main`` ou de ``ui.settings`` ne casse jamais.
+"""
 
 from __future__ import annotations
 
-import fcntl
 import logging
 import os
 import struct
 import subprocess
 import time
 from pathlib import Path
+
+try:  # fcntl + /dev/uinput : noyau Linux uniquement
+    import fcntl
+
+    UINPUT_DISPO = True
+except ImportError:  # pragma: no cover — Windows/macOS/Android
+    fcntl = None  # type: ignore[assignment]
+    UINPUT_DISPO = False
 
 log = logging.getLogger("dictee.paste")
 
@@ -30,9 +43,12 @@ CODES_TOUCHES = {
 
 
 class ClavierVirtuel:
-    """Périphérique clavier minimal créé via uinput."""
+    """Périphérique clavier minimal créé via uinput (Linux uniquement)."""
 
     def __init__(self) -> None:
+        if not UINPUT_DISPO or fcntl is None:
+            msg = "Clavier virtuel uinput indisponible sur cette plateforme (Linux requis)."
+            raise RuntimeError(msg)
         self.fd = os.open("/dev/uinput", os.O_WRONLY | os.O_NONBLOCK)
         fcntl.ioctl(self.fd, UI_SET_EVBIT, EV_KEY)
         for code in set(CODES_TOUCHES.values()):
