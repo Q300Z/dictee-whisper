@@ -274,7 +274,7 @@ class Daemon(QObject):
 
     @Slot(result="qint64")
     def getEntryCount(self) -> int:  # noqa: N802
-        return len(self.history.list())
+        return self.history.count()
 
     def _start_hold_watch(self) -> None:
         self._stop_hold_watch()
