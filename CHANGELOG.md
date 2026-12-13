@@ -4,6 +4,44 @@ Toutes les modifications notables de ce projet sont documentées dans ce fichier
 Le format suit [Keep a Changelog](https://keepachangelog.com/fr/1.1.0/) et le
 projet adhère au [versionnement sémantique](https://semver.org/lang/fr/).
 
+## [0.10.0] - 2026-12-13
+
+### Ajouté
+
+- Raccourci hybride « Ctrl+Alt » (nouveau défaut) : détection automatique
+  toggle / maintien (push-to-talk) par le listener evdev du démon, indépendamment
+  des raccourcis globaux de Plasma ;
+- Moteur de transcription haute précision pour les longs enregistrements
+  (nouveau module `transcriber`) ;
+- Migration de l'historique : ré-analyse des entrées existantes (colonnes
+  `segments` et `analysis_version`) ;
+- Barre de niveaux audio dans la fenêtre Historique ;
+- Icônes de zone conformes au KDE HIG (Monochrome/Status), avec support Plasma ;
+- Couplage systemd/D-Bus : `dictee setup` arrête proprement les instances
+  lancées hors systemd qui retenaient le nom D-Bus `org.dictee.Daemon`.
+
+### Modifié
+
+- Layout de la page Réglages ;
+- Le bouton × de l'overlay reste actif pendant la transcription (collision
+  annulation/bascule résolue).
+
+### Corrigé
+
+- Démon : le listener PTT evdev plantait au démarrage (evdev 2.0.0 : pas de
+  `DeviceInfo.name`) ; callbacks non sûrs inter-threads remplacés par des signaux
+  Qt ; hotplug des périphériques (ENODEV) et fuites de descripteurs gérés ;
+- Installeur KDE : garde KConfig6 du raccourci global (un choix utilisateur est
+  préservé, les défauts cassés réenregistrés), `kbuildsycoca6` gardé par
+  `which`, diagnostic porté sur les nœuds `/dev/input/event*` ;
+- `install.sh` : création du venv uv manquante à l'installation, garde
+  `BASH_SOURCE` sous `curl | bash` ;
+- Presse-papiers : le texte est copié après le collage, au lieu d'être effacé
+  par la restauration du presse-papiers précédent ;
+- Modèles Whisper : dépôt « turbo » valide et barre de progression via
+  `tqdm_class` (`callback_on_new_file` n'existe pas dans huggingface_hub 2.x) ;
+- `reloadConfig` recharge désormais `_max_seconds`.
+
 ## [0.9.0] - 2026-12-12
 
 Première version préparée pour le déploiement public.
@@ -100,4 +138,5 @@ Première version préparée pour le déploiement public.
 > Les versions antérieures (mono-fichier `dictee.py`) sont archivées hors
 > dépôt public.
 
+[0.10.0]: https://github.com/Q300Z/dictee-whisper/releases/tag/v0.10.0
 [0.9.0]: https://github.com/Q300Z/dictee-whisper/releases/tag/v0.9.0
