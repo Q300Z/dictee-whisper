@@ -13,8 +13,10 @@ c'est ``HistoryWindow`` qui exécute les ``QProcess`` asynchrones.
 from __future__ import annotations
 
 import re
+import shutil
 import uuid
 import zipfile
+from collections.abc import Callable
 from pathlib import Path
 
 from PySide6.QtCore import Signal
@@ -35,6 +37,28 @@ from PySide6.QtWidgets import (
 # Identifiant kdeconnect-cli : hexadécimal avec underscores/tirets (« 2f2386ce_c38d_… »).
 # Sert à rejeter les lignes parasites de la sortie (avertissements, textes libres).
 _ID_KDECONNECT = re.compile(r"^[0-9a-f][0-9a-f_-]{7,}$", re.IGNORECASE)
+
+# Outils externes utilisés pour les destinations de partage. Leur absence est
+# gérée par dégradation (entrée désactivée + message d'aide), jamais plantage.
+OUTILS_PARTAGE: tuple[str, ...] = (
+    "kdeconnect-cli",  # destinations « appareil KDE Connect »
+    "blueman-sendto",  # destinations « appareil Bluetooth » (envoi)
+    "bluetoothctl",  # liste locale des appareils Bluetooth appairés
+    "xdg-email",  # destination « client mail »
+)
+
+
+def outils_partage_disponibles(
+    which: Callable[[str], str | None] = shutil.which,
+) -> dict[str, bool]:
+    """Détecte la présence des outils externes de partage (une clé par outil).
+
+    ``which`` est injectable pour les tests (aucun processus réel n'est lancé).
+    Ce point central remplace les ``shutil.which`` éparpillés et servira de
+    base à une abstraction plateforme ultérieure (Windows : partage système ;
+    Android : intents natifs — voir PORTABILITE.md §3.4).
+    """
+    return {outil: which(outil) is not None for outil in OUTILS_PARTAGE}
 
 
 def parser_appareils_kdeconnect(sortie: str) -> list[tuple[str, str]]:

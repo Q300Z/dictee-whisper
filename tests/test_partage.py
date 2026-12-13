@@ -12,11 +12,13 @@ import pytest
 from PySide6.QtCore import Qt
 
 from dictee_whisper.ui.partage import (
+    OUTILS_PARTAGE,
     DialoguePartage,
     commande_bluetooth,
     commande_kdeconnect,
     commande_mail,
     fichiers_a_transmettre,
+    outils_partage_disponibles,
     parser_appareils_bluetooth,
     parser_appareils_kdeconnect,
 )
@@ -155,6 +157,22 @@ def test_fichiers_zip_audio_disparu_pas_d_orphelin(tmp_path: Path) -> None:
 def test_fichiers_wav_inexistant_leve_valueerror(tmp_path: Path) -> None:
     with pytest.raises(ValueError, match="n'existe plus"):
         fichiers_a_transmettre("wav", "texte", str(tmp_path / "absent.wav"), tmp_path)
+
+
+def test_outils_partage_disponibles_which_ininjectable() -> None:
+    # Aucun processus réel : `which` factice. Seuls kdeconnect-cli et bluetoothctl
+    # sont « installés » ; blueman-sendto et xdg-email absents.
+    presents = {"kdeconnect-cli", "bluetoothctl"}
+    resultat = outils_partage_disponibles(which=lambda nom: "/usr/bin/x" if nom in presents else None)
+    assert resultat == {
+        "kdeconnect-cli": True,
+        "blueman-sendto": False,
+        "bluetoothctl": True,
+        "xdg-email": False,
+    }
+    # Couverture : chaque outil de partage a bien une clé (dégradation propre
+    # par clé, jamais KeyError côté appelant).
+    assert set(resultat) == set(OUTILS_PARTAGE)
 
 
 def test_fichiers_contenu_inconnu(tmp_path: Path) -> None:

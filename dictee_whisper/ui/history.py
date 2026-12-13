@@ -55,6 +55,7 @@ from dictee_whisper.ui.partage import (
     commande_kdeconnect,
     commande_mail,
     fichiers_a_transmettre,
+    outils_partage_disponibles,
     parser_appareils_bluetooth,
     parser_appareils_kdeconnect,
 )
@@ -1066,15 +1067,16 @@ class HistoryWindow(QWidget):
         self._detec_bt = []
         # L'outil d'envoi Bluetooth est blueman-sendto ; sa présence est vérifiée
         # localement (bluetoothctl sert seulement à lister les appareils).
-        self._kde_outil_dispo = shutil.which("kdeconnect-cli") is not None
-        self._bt_outil_dispo = shutil.which("blueman-sendto") is not None
+        outils = outils_partage_disponibles()
+        self._kde_outil_dispo = outils["kdeconnect-cli"]
+        self._bt_outil_dispo = outils["blueman-sendto"]
         a_lancer = False
         if self._kde_outil_dispo:
             self._proc_kde_detect = self._lancer(
                 "kdeconnect-cli", ["--list-available", "--id-name-only"], self._fin_detection_kde, delai_garde_ms=30_000
             )
             a_lancer = True
-        if shutil.which("bluetoothctl") is not None:
+        if outils["bluetoothctl"]:
             self._proc_bt_detect = self._lancer(
                 "bluetoothctl", ["devices"], self._fin_detection_bt, delai_garde_ms=30_000
             )
