@@ -573,16 +573,17 @@ class Daemon(QObject):
     # dans l'introspection, pas la signature Python) : tout paramètre ajouté
     # ci-dessous doit être ajouté ici aussi.
     @Slot(str, int, str, result=str)
-    def getHistory(self, query: str = "", limit: int = 100, order: str = "desc") -> str:  # noqa: N802
+    def getHistory(self, query: str = "", limit: int = 100, order: str = "desc", offset: int = 0) -> str:  # noqa: N802
         """Historique filtré : {"entries": [[id, date_iso, duree_s, texte, modele,
         octets, chemin_audio], …], "total_count": n, "total_size": octets}.
 
         ``order`` : « desc » (défaut, plus récentes d'abord) ou « asc ».
+        ``limit``/``offset`` : pagination poussée en SQL (scroll infini).
         ``total_count``/``total_size`` portent sur TOUT l'historique (pas seulement
         la page renvoyée), pour le pied de page de la fenêtre d'historique.
         """
-        entries = self.history.list(query=query.strip() or None, order=order)
-        page = entries[:limit]
+        query = query.strip() or None
+        page = self.history.list(query=query, order=order, limit=max(0, int(limit)), offset=max(0, int(offset)))
         return json.dumps(
             {
                 "entries": [
@@ -598,7 +599,7 @@ class Daemon(QObject):
                     ]
                     for e in page
                 ],
-                "total_count": len(entries),
+                "total_count": self.history.count(query=query),
                 "total_size": self.history.total_size(),
                 "pending_migration": self.history.count_pending_migration(ANALYSIS_VERSION),
             }

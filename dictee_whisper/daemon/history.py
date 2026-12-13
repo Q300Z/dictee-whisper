@@ -93,15 +93,8 @@ class HistoryStore:
             row = self._conn.execute("SELECT * FROM entries WHERE id=?", (cur.lastrowid,)).fetchone()
         return _row_to_entry(row)
 
-    def list(
-        self,
-        *,
-        start: datetime | None = None,
-        end: datetime | None = None,
-        query: str | None = None,
-        order: str = "desc",
-    ) -> list[Entry]:
-        sql = "SELECT * FROM entries"
+    def _filtres(self, *, start: datetime | None, end: datetime | None, query: str | None) -> tuple[str, list[object]]:
+        """Clause WHERE + paramètres partagés par list() et count()."""
         clauses: list[str] = []
         params: list[object] = []
         if start:
@@ -113,12 +106,41 @@ class HistoryStore:
         if query:
             clauses.append("text LIKE ?")
             params.append(f"%{query}%")
-        if clauses:
-            sql += " WHERE " + " AND ".join(clauses)
-        sql += " ORDER BY created_at " + ("ASC" if order == "asc" else "DESC")
+        where = f" WHERE {' AND '.join(clauses)}" if clauses else ""
+        return where, params
+
+    def list(
+        self,
+        *,
+        start: datetime | None = None,
+        end: datetime | None = None,
+        query: str | None = None,
+        order: str = "desc",
+        limit: int | None = None,
+        offset: int = 0,
+    ) -> list[Entry]:
+        """Entrées filtrées. ``limit``/``offset`` sont poussés en SQL : une page
+        ne matérialise que les lignes demandées (recherche comprise)."""
+        where, params = self._filtres(start=start, end=end, query=query)
+        sql = f"SELECT * FROM entries{where} ORDER BY created_at " + ("ASC" if order == "asc" else "DESC")
+        if limit is not None:
+            sql += " LIMIT ?"
+            params.append(max(0, int(limit)))
+        elif offset > 0:
+            sql += " LIMIT -1"  # SQLite : OFFSET exige LIMIT (-1 = pas de limite)
+        if offset > 0:
+            sql += " OFFSET ?"
+            params.append(int(offset))
         with self._lock:
             rows = self._conn.execute(sql, params).fetchall()
         return [_row_to_entry(r) for r in rows]
+
+    def count(self, *, start: datetime | None = None, end: datetime | None = None, query: str | None = None) -> int:
+        """Nombre d'entrées correspondant aux filtres, sans matérialiser les lignes."""
+        where, params = self._filtres(start=start, end=end, query=query)
+        with self._lock:
+            row = self._conn.execute(f"SELECT COUNT(*) AS n FROM entries{where}", params).fetchone()
+        return int(row["n"])
 
     def get(self, entry_id: int) -> Entry | None:
         with self._lock:

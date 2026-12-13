@@ -50,6 +50,25 @@ def test_crud(tmp_path: Path) -> None:
     store.close()
 
 
+def test_list_limit_offset_pousses_en_sql(tmp_path: Path) -> None:
+    """limit/offset sont appliqués en SQL : seules les lignes de la page sont
+    matérialisées (3 entrées en base : alphonse, beta, alpha en ordre desc)."""
+    store = make_store(tmp_path)
+    assert store.count() == 3
+    assert [e.text for e in store.list(limit=2)] == ["alphonse", "beta"]
+    assert [e.text for e in store.list(limit=2, offset=2)] == ["alpha"]
+    assert store.list(limit=0) == []
+    assert store.list(offset=10) == []
+    store.close()
+
+
+def test_count_avec_filtres(tmp_path: Path) -> None:
+    store = make_store(tmp_path)
+    assert store.count(query="alph") == 2  # alphonse + alpha
+    assert store.count(query="zzz") == 0
+    store.close()
+
+
 def test_suppression_retire_ligne_et_fichier(tmp_path: Path) -> None:
     store = make_store(tmp_path)
     wav = tmp_path / "audio.wav"
