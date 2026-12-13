@@ -1012,8 +1012,9 @@ class HistoryWindow(QWidget):
         )
         # Si le contenu ne remplit pas la fenêtre (ou que l'utilisateur est déjà en
         # bas), enchaîner le chargement de la page suivante sans intervention.
+        # Contexte « self » : le timer est annulé si la fenêtre meurt avant le tir.
         if restantes > 0:
-            QTimer.singleShot(0, lambda: self._on_scroll(0))
+            QTimer.singleShot(0, self, lambda: self._on_scroll(0))
 
     # -- Actions --------------------------------------------------------------- #
     def _on_copy(self, entry_id: int, texte: str) -> None:
