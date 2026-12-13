@@ -195,9 +195,9 @@ def test_history_window_bandeau_migration() -> None:
             pass
 
     win = HistoryWindow(FauxClient(), app)
-    win._on_history({"entries": [], "total_count": 0, "total_size": 0, "pending_migration": 3})  # noqa: SLF001
+    win._on_history({"entries": [], "total_count": 0, "total_size": 0, "pending_migration": 3}, win._generation)  # noqa: SLF001
     assert win._banner_migration.isHidden() is False  # noqa: SLF001
     assert "3 anciens enregistrements" in win._lbl_migration.text()  # noqa: SLF001
 
-    win._on_history({"entries": [], "total_count": 0, "total_size": 0, "pending_migration": 0})  # noqa: SLF001
+    win._on_history({"entries": [], "total_count": 0, "total_size": 0, "pending_migration": 0}, win._generation)  # noqa: SLF001
     assert win._banner_migration.isHidden() is True  # noqa: SLF001

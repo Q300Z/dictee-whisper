@@ -62,7 +62,7 @@ from dictee_whisper.ui.partage import (
 
 log = logging.getLogger("dictee.ui.history")
 
-_LIMITE = 100  # page maximale (l'historique complet peut être plus long)
+_LIMITE = 100  # taille d'une page (scroll infini : les pages se chargent au défilement)
 
 
 def _fmt_duree(seconds: float) -> str:
@@ -729,6 +729,12 @@ class HistoryWindow(QWidget):
         self._detec_bt: list[tuple[str, str]] = []
         self._kde_outil_dispo = False
         self._bt_outil_dispo = False
+        # Pagination « scroll infini » : cartes affichées, total de la dernière
+        # réponse, garde anti-double-chargement, génération (réponses obsolètes).
+        self._nb_affichees = 0
+        self._total_count = 0
+        self._chargement_plus = False
+        self._generation = 0
 
         # Lecteur audio (une seule lecture à la fois).
         self._audio_output = QAudioOutput(self)
@@ -824,6 +830,7 @@ class HistoryWindow(QWidget):
         self._layout_page.addStretch(1)
         self._scroll.setWidget(self._page)
         root.addWidget(self._scroll, 1)
+        self._scroll.verticalScrollBar().valueChanged.connect(self._on_scroll)
 
         self._vide = QLabel("Aucune dictée pour le moment.\nUtilisez « Nouvelle dictée » pour commencer.")
         self._vide.setAlignment(Qt.AlignmentFlag.AlignCenter)
@@ -844,24 +851,65 @@ class HistoryWindow(QWidget):
 
     def refresh(self) -> None:
         """Recharge la liste depuis le démon (asynchrone ; échec silencieux)."""
+        self._generation += 1
         query = self._search.text().strip()
         ordre = self._tri.currentData() or "desc"
+        gen = self._generation
         self._client.fetch_json(  # type: ignore[union-attr]
             "getHistory",
-            (query, _LIMITE, ordre),
-            lambda data: self._on_history(data),
+            (query, _LIMITE, ordre, 0),
+            lambda data: self._on_history(data, gen),
         )
 
-    def _on_history(self, data: object) -> None:
+    @staticmethod
+    def _extraire_entries(data: object) -> list:
+        """Extrait les entrées valides d'une réponse getHistory ([] si malformée)."""
+        if not isinstance(data, dict) or not isinstance(data.get("entries"), list):
+            return []
+        return [e for e in data["entries"] if isinstance(e, list) and len(e) >= 7]
+
+    def _on_history(self, data: object, gen: int) -> None:
+        if gen != self._generation:
+            return  # réponse obsolète (recherche/tri/refresh intervenus entre-temps)
         if not isinstance(data, dict) or not isinstance(data.get("entries"), list):
             log.warning("Réponse getHistory inattendue : %r", data)
             return
-        entries = [e for e in data["entries"] if isinstance(e, list) and len(e) >= 7]
-        # Arrêter la lecture si l'entrée en cours a disparu de la page.
+        entries = self._extraire_entries(data)
+        # Arrêter la lecture si l'entrée en cours a disparu de la liste.
         if self._playing_id is not None and self._playing_id not in {e[0] for e in entries}:
             self._stop_play()
         self._maj_bandeau_migration(int(data.get("pending_migration", 0)))
         self._render(entries, int(data.get("total_count", len(entries))), int(data.get("total_size", 0)))
+
+    def _on_scroll(self, _value: int) -> None:
+        """Scroll infini : près du bas de la barre, charger la page suivante."""
+        bar = self._scroll.verticalScrollBar()
+        reste = self._total_count > self._nb_affichees
+        if bar.value() >= bar.maximum() - 60 and reste and not self._chargement_plus:
+            self._charger_plus()
+
+    def _charger_plus(self) -> None:
+        """Demande la page suivante (OFFSET = cartes déjà affichées) au démon."""
+        self._chargement_plus = True
+        query = self._search.text().strip()
+        ordre = self._tri.currentData() or "desc"
+        gen = self._generation
+        self._client.fetch_json(  # type: ignore[union-attr]
+            "getHistory",
+            (query, _LIMITE, ordre, self._nb_affichees),
+            lambda data: self._on_plus(data, gen),
+        )
+
+    def _on_plus(self, data: object, gen: int) -> None:
+        self._chargement_plus = False
+        if gen != self._generation:
+            return  # réponse obsolète
+        entries = self._extraire_entries(data)
+        if not entries:
+            return
+        total = int(data.get("total_count", self._total_count)) if isinstance(data, dict) else self._total_count
+        taille = int(data.get("total_size", 0)) if isinstance(data, dict) else 0
+        self._render(entries, total, taille, append=True)
 
     def _maj_bandeau_migration(self, pending: int, *, running: bool = False, done: int = 0, total: int = 0) -> None:
         if running:
@@ -909,18 +957,23 @@ class HistoryWindow(QWidget):
             self.refresh()
 
     # -- Rendu ---------------------------------------------------------------- #
-    def _render(self, entries: list, total_count: int, total_size: int) -> None:
-        # Supprime uniquement les anciennes CARTES (le placeholder « vide » et le
-        # stretch sont conservés : takeAt(0) les aurait détruits à leur tour).
-        i = 0
-        while i < self._layout_page.count():
-            item = self._layout_page.itemAt(i)
-            widget = item.widget() if item is not None else None
-            if isinstance(widget, (_EntryCard, _Ligne)):
-                self._layout_page.takeAt(i)
-                widget.deleteLater()
-            else:
-                i += 1
+    def _render(self, entries: list, total_count: int, total_size: int, *, append: bool = False) -> None:
+        if not append:
+            # Supprime uniquement les anciennes CARTES (le placeholder « vide » et le
+            # stretch sont conservés : takeAt(0) les aurait détruits à leur tour).
+            i = 0
+            while i < self._layout_page.count():
+                item = self._layout_page.itemAt(i)
+                widget = item.widget() if item is not None else None
+                if isinstance(widget, (_EntryCard, _Ligne)):
+                    self._layout_page.takeAt(i)
+                    widget.deleteLater()
+                else:
+                    i += 1
+            self._nb_affichees = 0
+        elif entries:
+            # Séparateur entre l'ancienne dernière carte et la première de la page.
+            self._layout_page.insertWidget(self._layout_page.count() - 1, _Ligne(self._page))
         for index, entry in enumerate(entries):
             carte = _EntryCard(entry, self._page)
             carte.copyRequested.connect(self._on_copy)
@@ -937,8 +990,11 @@ class HistoryWindow(QWidget):
                 # Ligne légère entre les entrées (au lieu d'un simple espace).
                 self._layout_page.insertWidget(self._layout_page.count() - 1, _Ligne(self._page))
 
-        self._vide.setVisible(not entries)
-        if not entries:
+        self._nb_affichees += len(entries)
+        self._total_count = total_count
+
+        self._vide.setVisible(not self._nb_affichees)
+        if not self._nb_affichees:
             query = self._search.text().strip()
             if query:
                 self._vide.setText(f"Aucun résultat pour « {query} ».")
@@ -946,13 +1002,18 @@ class HistoryWindow(QWidget):
                 self._vide.setText("Aucune dictée pour le moment.\nUtilisez « Nouvelle dictée » pour commencer.")
         mot = "dictée" if total_count <= 1 else "dictées"
         url = QUrl.fromLocalFile(str(RECORDINGS_DIR)).toString()
+        restantes = total_count - self._nb_affichees
         note = ""
-        if total_count > len(entries):
-            note = f" · {total_count - len(entries)} plus anciennes non affichées (limite de {_LIMITE})"
+        if restantes > 0:
+            note = f" · {restantes} de plus à charger (faites défiler vers le bas)"
         self._pied.setText(
             f"{total_count} {mot} · {_fmt_taille(total_size)} au total{note} · "
             f'Fichiers audio : <a href="{url}">{RECORDINGS_DIR}</a>'
         )
+        # Si le contenu ne remplit pas la fenêtre (ou que l'utilisateur est déjà en
+        # bas), enchaîner le chargement de la page suivante sans intervention.
+        if restantes > 0:
+            QTimer.singleShot(0, lambda: self._on_scroll(0))
 
     # -- Actions --------------------------------------------------------------- #
     def _on_copy(self, entry_id: int, texte: str) -> None:
