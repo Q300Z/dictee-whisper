@@ -230,9 +230,17 @@ class DaemonClient(QObject):
             callback(fallback)
             return
         try:
-            callback(parse(raw))
+            valeur = parse(raw)
         except (TypeError, ValueError):
+            # Réponse inexploitable : le callback reçoit le repli (promesse de
+            # fetch_json/fetch_bool) — sinon une garde appelante (ex.
+            # _chargement_plus du scroll infini) resterait bloquée à jamais.
             log.warning("Réponse inattendue à %s : %r", member, raw)
+            valeur = fallback
+        try:
+            callback(valeur)
+        except (TypeError, ValueError):
+            log.exception("Erreur du callback sur %s", member)
             callback(fallback)
 
     def fetch_model(self) -> None:
