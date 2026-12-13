@@ -590,7 +590,7 @@ class Daemon(QObject):
     # Le décorateur @Slot fixe la signature D-Bus (c'est LUI que PySide6 expose
     # dans l'introspection, pas la signature Python) : tout paramètre ajouté
     # ci-dessous doit être ajouté ici aussi.
-    @Slot(str, int, str, result=str)
+    @Slot(str, int, str, int, result=str)
     def getHistory(self, query: str = "", limit: int = 100, order: str = "desc", offset: int = 0) -> str:  # noqa: N802
         """Historique filtré : {"entries": [[id, date_iso, duree_s, texte, modele,
         octets, chemin_audio], …], "total_count": n, "total_size": octets}.
